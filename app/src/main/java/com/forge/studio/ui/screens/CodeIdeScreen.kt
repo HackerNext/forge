@@ -252,7 +252,7 @@ fun CodeIdeScreen(
                 .padding(horizontal = 16.dp, vertical = 10.dp)
         ) {
             ElasticClayButton(
-                onClick = { viewModel.launchFullCloudPipeline(project.name) },
+                onClick = { viewModel.launchFullCloudPipeline("", preserveWorkspace = true) },
                 enabled = !uiState.isDispatchingRender,
                 containerColor = ForgeColors.MoltenOrange,
                 modifier = Modifier.fillMaxWidth()

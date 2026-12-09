@@ -16,8 +16,10 @@ import com.forge.studio.domain.model.VideoAspectRatio
 import com.forge.studio.domain.model.WorkspaceFile
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
 import java.util.UUID
 
 object CloudEngineTemplates {
@@ -176,11 +178,16 @@ object CloudEngineTemplates {
         jobId: String = "bootstrap",
         directorMode: DirectorMode = DirectorMode.AUTONOMOUS,
         topic: String = "Autonomous AI Video Creation with Forge",
+        title: String = topic,
+        aspectRatioLabel: String = inferAspectRatioLabel(width, height),
         width: Int = 1080,
         height: Int = 1920,
         fps: Int = 30,
         durationSec: Int = 20,
-        voiceId: String = "en-US-AndrewNeural"
+        voiceId: String = "en-US-AndrewNeural",
+        ffmpegPipeline: FfmpegPipelineSpec = FfmpegPipelineSpec(),
+        workspaceFiles: List<WorkspaceFile> = emptyList(),
+        preserveCustomTsx: Boolean = false
     ): Pair<Map<String, String>, Map<String, String>> {
         val dir = workspaceDir.trim('/')
         val textFiles = linkedMapOf<String, String>()
@@ -199,21 +206,42 @@ object CloudEngineTemplates {
         textFiles["$dir/src/storyboard.json"] = readAssetTemplate(context, "storyboard.json")
         textFiles["$dir/public/captions.json"] = readAssetTemplate(context, "captions.json")
         textFiles["$dir/public/assets_manifest.json"] = readAssetTemplate(context, "assets_manifest.json")
-        textFiles["$dir/ffmpeg/pipeline.json"] = prettyJson.encodeToString(FfmpegPipelineSpec())
+        textFiles["$dir/ffmpeg/pipeline.json"] = prettyJson.encodeToString(ffmpegPipeline)
+
+        if (preserveCustomTsx && workspaceFiles.isNotEmpty()) {
+            workspaceFiles.forEach { file ->
+                val repoPath = if (file.path.startsWith(".github/") || file.path.startsWith("$dir/")) {
+                    file.path
+                } else {
+                    "$dir/${file.path.trimStart('/')}"
+                }
+                textFiles[repoPath] = file.content
+            }
+        }
 
         val brandJson = prettyJson.encodeToString(brandKit)
         textFiles["$dir/brand/brand_kit.json"] = brandJson
 
+        val activeSkillSlugs = enabledSkills.filter { it.enabled }.map { it.slug }
+        val resolvedTitle = title.trim().ifBlank { topic.take(60) }
         val jobSpecJson = prettyJson.encodeToString(
             buildJsonObject {
                 put("job_id", jobId)
                 put("mode", directorMode.cliMode)
+                put("prompt", topic)
                 put("topic", topic)
+                put("title", resolvedTitle)
+                put("aspectRatio", aspectRatioLabel)
                 put("width", width)
                 put("height", height)
                 put("fps", fps)
+                put("durationSec", durationSec)
                 put("duration_sec", durationSec)
                 put("voice", voiceId)
+                putJsonArray("activeSkills") {
+                    activeSkillSlugs.forEach { add(it) }
+                }
+                put("preserve_custom_tsx", preserveCustomTsx)
             }
         )
         textFiles["$dir/job_spec.json"] = jobSpecJson
@@ -235,6 +263,12 @@ object CloudEngineTemplates {
         }
 
         return textFiles to base64Files
+    }
+
+    private fun inferAspectRatioLabel(width: Int, height: Int): String = when {
+        width == height -> "1:1"
+        height > width -> "9:16"
+        else -> "16:9"
     }
 
     fun packageJsonTemplate(): String = """

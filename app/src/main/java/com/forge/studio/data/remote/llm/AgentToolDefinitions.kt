@@ -42,7 +42,7 @@ object AgentToolDefinitions {
         ),
         AgentToolSpec(
             name = "write_file",
-            description = "Create or overwrite a workspace file (such as src/Root.tsx, src/Composition.tsx, src/scenes/Hero.tsx, or ffmpeg/pipeline.json).",
+            description = "Create or overwrite a workspace file (such as src/Root.tsx, src/MainVideo.tsx, src/scenes/Hero.tsx, or ffmpeg/pipeline.json).",
             parametersSchema = buildJsonObject {
                 put("type", "object")
                 putJsonObject("properties") {
@@ -238,11 +238,14 @@ object AgentToolDefinitions {
             buildJsonObject {
                 putJsonArray("functionDeclarations") {
                     allTools.forEach { spec ->
+                        val props = spec.parametersSchema["properties"] as? JsonObject
                         add(
                             buildJsonObject {
                                 put("name", spec.name)
                                 put("description", spec.description)
-                                put("parameters", spec.parametersSchema)
+                                if (props != null && props.isNotEmpty()) {
+                                    put("parameters", spec.parametersSchema)
+                                }
                             }
                         )
                     }

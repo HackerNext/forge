@@ -215,19 +215,22 @@ class AnthropicLlmClient(
 
 class GeminiLlmClient(
     private val config: AiConfig,
-    private val client: OkHttpClient
+    private val client: OkHttpClient,
+    private val apiBaseUrl: String = DEFAULT_BASE_URL
 ) : LlmClient {
 
     private val json = Json { ignoreUnknownKeys = true }
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+    @Volatile
+    private var resolvedModel: String? = null
 
     override suspend fun completeTurn(
         systemPrompt: String,
         history: List<LlmTurnMessage>
     ): Result<LlmResponse> = withContext(Dispatchers.IO) {
         runCatching {
-            require(config.geminiApiKey.isNotBlank()) { "Gemini API key is missing." }
-            val model = config.model.ifBlank { LlmProvider.GEMINI.defaultModel }
+            val apiKey = config.geminiApiKey.trim()
+            require(apiKey.isNotBlank()) { "Gemini API key is missing." }
 
             val contentsJson = buildJsonArray {
                 history.forEach { msg ->
@@ -240,7 +243,7 @@ class GeminiLlmClient(
                         })
                         is LlmTurnMessage.Assistant -> add(buildJsonObject {
                             put("role", "model")
-                            if (msg.rawGeminiParts != null) {
+                            if (msg.rawGeminiParts != null && msg.rawGeminiParts.isNotEmpty()) {
                                 put("parts", msg.rawGeminiParts)
                             } else {
                                 putJsonArray("parts") {
@@ -254,6 +257,9 @@ class GeminiLlmClient(
                                                 put("args", tc.arguments)
                                             }
                                         })
+                                    }
+                                    if (msg.text.isBlank() && msg.toolCalls.isEmpty()) {
+                                        add(buildJsonObject { put("text", " ") })
                                     }
                                 }
                             }
@@ -288,57 +294,219 @@ class GeminiLlmClient(
                 put("tools", AgentToolDefinitions.toGeminiTools())
             }.toString()
 
-            val url =
-                "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=${config.geminiApiKey}"
-            val request = Request.Builder()
-                .url(url)
-                .header("content-type", "application/json")
-                .post(payload.toRequestBody(jsonMediaType))
-                .build()
+            val primaryModel = resolvedModel ?: normalizeModelId(config.model)
+            val tried = LinkedHashSet<String>()
+            var lastError: String? = null
 
-            client.newCall(request).execute().use { resp ->
-                val raw = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) {
-                    error("Gemini API ${resp.code}: ${raw.take(500)}")
-                }
-                val root = json.parseToJsonElement(raw).jsonObject
-                val candidate = root["candidates"]?.jsonArray?.firstOrNull()?.jsonObject
-                    ?: error("Gemini returned no candidates.")
-                val parts = candidate["content"]?.jsonObject?.get("parts")?.jsonArray
-                    ?: JsonArray(emptyList())
-
-                val textParts = mutableListOf<String>()
-                val thinkingParts = mutableListOf<String>()
-                val toolCalls = mutableListOf<LlmToolCall>()
-
-                parts.forEach { el ->
-                    val obj = el.jsonObject
-                    val isThought = obj["thought"]?.jsonPrimitive?.booleanOrNull == true
-                    val textVal = obj["text"]?.jsonPrimitive?.contentOrNull
-                    if (textVal != null) {
-                        if (isThought) thinkingParts += textVal else textParts += textVal
-                    }
-                    val fnCall = obj["functionCall"] as? JsonObject
-                    if (fnCall != null) {
-                        val name = fnCall["name"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                        val args = fnCall["args"] as? JsonObject ?: JsonObject(emptyMap())
-                        if (name.isNotBlank()) {
-                            toolCalls += LlmToolCall(
-                                id = UUID.randomUUID().toString().take(8),
-                                name = name,
-                                arguments = args
-                            )
-                        }
-                    }
-                }
-
-                LlmResponse(
-                    text = textParts.joinToString("\n").trim(),
-                    thinking = thinkingParts.joinToString("\n").trim().ifBlank { null },
-                    toolCalls = toolCalls,
-                    rawGeminiParts = parts
-                )
+            val initialAttempt = executeGenerateContent(primaryModel, apiKey, payload)
+            tried += primaryModel
+            if (initialAttempt.response != null) {
+                resolvedModel = primaryModel
+                return@runCatching initialAttempt.response
             }
+            if (initialAttempt.statusCode != 404) {
+                error("Gemini API ${initialAttempt.statusCode}: ${initialAttempt.errorBody.take(500)}")
+            }
+            lastError = "Gemini API 404 ($primaryModel): ${initialAttempt.errorBody.take(300)}"
+
+            val discovered = discoverCompatibleModels(apiKey)
+            val fallbackCandidates = (discovered + FALLBACK_MODELS)
+                .map { normalizeModelId(it) }
+                .distinct()
+                .filter { it !in tried }
+
+            for (candidate in fallbackCandidates) {
+                tried += candidate
+                val attempt = executeGenerateContent(candidate, apiKey, payload)
+                if (attempt.response != null) {
+                    resolvedModel = candidate
+                    return@runCatching attempt.response
+                }
+                lastError = "Gemini API ${attempt.statusCode} ($candidate): ${attempt.errorBody.take(300)}"
+                if (attempt.statusCode != 404) {
+                    error("Gemini API ${attempt.statusCode}: ${attempt.errorBody.take(500)}")
+                }
+            }
+
+            error(lastError ?: "No compatible Gemini generateContent model found for this API key.")
+        }
+    }
+
+    private data class GenerateAttempt(
+        val statusCode: Int,
+        val response: LlmResponse? = null,
+        val errorBody: String = ""
+    )
+
+    private fun executeGenerateContent(
+        model: String,
+        apiKey: String,
+        payload: String
+    ): GenerateAttempt {
+        val base = apiBaseUrl.trimEnd('/')
+        val url = "$base/models/$model:generateContent?key=$apiKey"
+        val request = Request.Builder()
+            .url(url)
+            .header("content-type", "application/json")
+            .post(payload.toRequestBody(jsonMediaType))
+            .build()
+
+        client.newCall(request).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                return GenerateAttempt(statusCode = resp.code, errorBody = raw)
+            }
+            return GenerateAttempt(statusCode = resp.code, response = parseGeminiResponse(raw))
+        }
+    }
+
+    private fun parseGeminiResponse(raw: String): LlmResponse {
+        val root = json.parseToJsonElement(raw).jsonObject
+        val candidate = root["candidates"]?.jsonArray?.firstOrNull()?.jsonObject
+            ?: error("Gemini returned no candidates.")
+        val finishReason = candidate["finishReason"]?.jsonPrimitive?.contentOrNull
+        val parts = candidate["content"]?.jsonObject?.get("parts")?.jsonArray
+            ?: JsonArray(emptyList())
+
+        val textParts = mutableListOf<String>()
+        val thinkingParts = mutableListOf<String>()
+        val toolCalls = mutableListOf<LlmToolCall>()
+
+        parts.forEach { el ->
+            val obj = el.jsonObject
+            val isThought = obj["thought"]?.jsonPrimitive?.booleanOrNull == true
+            val textVal = obj["text"]?.jsonPrimitive?.contentOrNull
+            if (textVal != null) {
+                if (isThought) thinkingParts += textVal else textParts += textVal
+            }
+            val fnCall = obj["functionCall"] as? JsonObject
+            if (fnCall != null) {
+                val name = fnCall["name"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                val args = fnCall["args"] as? JsonObject ?: JsonObject(emptyMap())
+                if (name.isNotBlank()) {
+                    toolCalls += LlmToolCall(
+                        id = UUID.randomUUID().toString().take(8),
+                        name = name,
+                        arguments = args
+                    )
+                }
+            }
+        }
+
+        if (textParts.isEmpty() && toolCalls.isEmpty()) {
+            error("Gemini returned an empty response (finishReason=${finishReason ?: "unknown"}).")
+        }
+
+        return LlmResponse(
+            text = textParts.joinToString("\n").trim(),
+            thinking = thinkingParts.joinToString("\n").trim().ifBlank { null },
+            toolCalls = toolCalls,
+            rawGeminiParts = parts
+        )
+    }
+
+    private fun discoverCompatibleModels(apiKey: String): List<String> {
+        val base = apiBaseUrl.trimEnd('/')
+        val request = Request.Builder()
+            .url("$base/models?key=$apiKey")
+            .get()
+            .build()
+        return runCatching {
+            client.newCall(request).execute().use { resp ->
+                if (!resp.isSuccessful) return@use emptyList()
+                val body = resp.body?.string().orEmpty()
+                val root = json.parseToJsonElement(body).jsonObject
+                val modelsArr = root["models"]?.jsonArray ?: return@use emptyList()
+                val available = modelsArr.mapNotNull { el ->
+                    val obj = el.jsonObject
+                    val rawName = obj["name"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                    val clean = rawName.removePrefix("models/").trim()
+                    val methods = obj["supportedGenerationMethods"]?.jsonArray
+                        ?.mapNotNull { it.jsonPrimitive.contentOrNull }
+                        .orEmpty()
+                    if (clean.startsWith("gemini-", ignoreCase = true) &&
+                        "generateContent" in methods &&
+                        !isNonTextGenerationModel(clean)
+                    ) {
+                        clean
+                    } else {
+                        null
+                    }
+                }
+                val prioritized = PREFERRED_MODEL_ORDER.filter { pref -> pref in available }
+                val remaining = available.filterNot { it in prioritized }
+                prioritized + remaining
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    companion object {
+        const val DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+
+        val PREFERRED_MODEL_ORDER = listOf(
+            "gemini-3-flash-preview",
+            "gemini-3.1-pro-preview",
+            "gemini-2.5-flash-latest",
+            "gemini-3.8-flash",
+            "gemini-4-hydrogen",
+            "gemini-4-neon",
+            "gemini-4-carbon",
+            "gemini-3.7-flash",
+            "gemini-3.5-flash-lite",
+            "gemini-3-flash"
+        )
+
+        val FALLBACK_MODELS = listOf(
+            "gemini-3-flash-preview",
+            "gemini-3.1-pro-preview",
+            "gemini-2.5-flash-latest",
+            "gemini-3.8-flash",
+            "gemini-4-hydrogen",
+            "gemini-4-neon",
+            "gemini-3.5-flash-lite",
+            "gemini-3.7-flash"
+        )
+
+        val LEGACY_MODEL_ALIASES = mapOf(
+            "gemini-2.5-pro" to "gemini-3.8-flash",
+            "gemini-2.5-flash" to "gemini-3.8-flash",
+            "gemini-2.5-flash-lite" to "gemini-3.5-flash-lite",
+            "gemini-2.0-flash" to "gemini-3.8-flash",
+            "gemini-2.0-flash-exp" to "gemini-3.8-flash",
+            "gemini-2.0-pro-exp" to "gemini-3.8-flash",
+            "gemini-1.5-pro" to "gemini-3.8-flash",
+            "gemini-1.5-pro-latest" to "gemini-3.8-flash",
+            "gemini-1.5-flash" to "gemini-3.8-flash",
+            "gemini-1.5-flash-latest" to "gemini-3.8-flash",
+            "gemini-pro" to "gemini-3.8-flash"
+        )
+
+        fun normalizeModelId(raw: String): String {
+            var cleaned = raw.trim()
+            if (cleaned.startsWith("models/", ignoreCase = true)) {
+                cleaned = cleaned.substring("models/".length).trim()
+            }
+            if (cleaned.isBlank() ||
+                cleaned.contains(' ') ||
+                !cleaned.startsWith("gemini-", ignoreCase = true)
+            ) {
+                return LlmProvider.GEMINI.defaultModel
+            }
+            val lower = cleaned.lowercase()
+            return LEGACY_MODEL_ALIASES[lower] ?: cleaned
+        }
+
+        private fun isNonTextGenerationModel(modelId: String): Boolean {
+            val lower = modelId.lowercase()
+            return "embedding" in lower ||
+                "imagen" in lower ||
+                "veo" in lower ||
+                "aqa" in lower ||
+                "tts" in lower ||
+                "live" in lower ||
+                "native-audio" in lower ||
+                "robotics" in lower ||
+                "image" in lower
         }
     }
 }
@@ -611,7 +779,7 @@ class DemoAutonomousLlmClient(
                     )
                 } else {
                     LlmResponse(
-                        text = "Static checks passed! Your Remotion TSX project, storyboard, and FFmpeg pipeline are ready in the Studio & Code tabs.\n\nConnect a GitHub repository in **Cloud & Keys** whenever you're ready to execute the cloud Remotion + FFmpeg render and download the final MP4.",
+                        text = "Static checks passed! Your Remotion TSX project, storyboard, and FFmpeg pipeline are ready in the Studio & Code tabs.\n\nConnect a GitHub repository in **Engine** whenever you're ready to execute the cloud Remotion + FFmpeg render and download the final MP4.",
                         thinking = "GitHub repository is not connected yet, so skipping cloud dispatch cleanly and surfacing the interactive storyboard preview + generated code.",
                         toolCalls = emptyList()
                     )
@@ -682,7 +850,8 @@ class DemoAutonomousLlmClient(
     }
 
     private fun extractHeroHeadline(prompt: String): String {
-        val cleaned = prompt
+        val cleanPrompt = prompt.replace(Regex("\\[Armed Skills:.*?\\]", RegexOption.DOT_MATCHES_ALL), " ")
+        val cleaned = cleanPrompt
             .replace(Regex("[^A-Za-z0-9 ]"), " ")
             .trim()
             .split(Regex("\\s+"))

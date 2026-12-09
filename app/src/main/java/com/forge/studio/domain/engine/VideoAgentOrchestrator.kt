@@ -19,6 +19,7 @@ import com.forge.studio.domain.model.GitHubConfig
 import com.forge.studio.domain.model.MessageRole
 import com.forge.studio.domain.model.PipelineStage
 import com.forge.studio.domain.model.QaReport
+import com.forge.studio.domain.model.RenderMode
 import com.forge.studio.domain.model.RenderReport
 import com.forge.studio.domain.model.StoryboardPlan
 import com.forge.studio.domain.model.StoryboardScene
@@ -69,10 +70,15 @@ class VideoAgentOrchestrator(
         userPrompt: String,
         aiConfig: AiConfig,
         gitHubConfig: GitHubConfig,
-        callbacks: AgentRunCallbacks
+        callbacks: AgentRunCallbacks,
+        directorContextNote: String = "",
+        cloudBundleSyncProvider: ((ForgeProject, String) -> Pair<Map<String, String>, Map<String, String>>?)? = null
     ): ForgeProject {
-        var project = initialProject
-        val userMsg = AgentMessage(role = MessageRole.USER, content = userPrompt)
+        val cleanPrompt = userPrompt.trim()
+        var project = initialProject.copy(
+            lastPrompt = cleanPrompt.ifBlank { initialProject.lastPrompt }
+        )
+        val userMsg = AgentMessage(role = MessageRole.USER, content = cleanPrompt)
         project = project.copy(messages = project.messages + userMsg)
         callbacks.onProjectUpdated(project)
 
@@ -83,16 +89,18 @@ class VideoAgentOrchestrator(
             fps = project.fps,
             durationSec = project.durationSec,
             hasGitHubConfigured = gitHubConfig.isConfigured(),
-            isFfmpegOnlyMode = project.renderMode.cliValue == "ffmpeg_only",
+            isFfmpegOnlyMode = project.renderMode == RenderMode.FFMPEG_ONLY,
             firstAttachmentRepoPath = project.attachments.firstOrNull()?.repoRelativePath
         )
 
         val systemPrompt = buildSystemPrompt(project, gitHubConfig)
-        val conversation = mutableListOf<LlmTurnMessage>(
-            LlmTurnMessage.User(buildContextualUserPrompt(project, userPrompt))
+        val conversation = buildInitialConversation(
+            priorMessages = initialProject.messages,
+            currentPrompt = buildContextualUserPrompt(project, cleanPrompt, directorContextNote)
         )
 
         var cloudApprovalGrantedForRun = false
+        var hasCommittedInRun = false
 
         for (turn in 1..MAX_TURNS) {
             callbacks.onPhaseChanged(AgentPhase.THINKING, "Agent turn $turn/$MAX_TURNS · Reasoning...")
@@ -191,6 +199,9 @@ class VideoAgentOrchestrator(
                     project = project,
                     toolCall = tc,
                     gitHubConfig = gitHubConfig,
+                    hasCommittedInRun = hasCommittedInRun,
+                    cloudBundleSyncProvider = cloudBundleSyncProvider,
+                    onCommitted = { hasCommittedInRun = true },
                     onLiveProjectUpdate = { liveProj ->
                         project = liveProj
                         callbacks.onProjectUpdated(project)
@@ -283,7 +294,7 @@ class VideoAgentOrchestrator(
         onProjectUpdated: (ForgeProject) -> Unit,
         onStatus: (String) -> Unit
     ): Result<ForgeProject> = runCatching {
-        require(gitHubConfig.isConfigured()) { "Connect a GitHub repository in Cloud & Keys first." }
+        require(gitHubConfig.isConfigured()) { "Connect a GitHub repository in Engine first." }
         var current = project
 
         onStatus("Validating Remotion TSX & FFmpeg pipeline...")
@@ -304,6 +315,7 @@ class VideoAgentOrchestrator(
             project = current,
             compositionId = current.compositionId,
             gitHubConfig = gitHubConfig,
+            topic = current.lastPrompt.ifBlank { current.storyboard?.title ?: current.name },
             onProjectUpdated = {
                 current = it
                 onProjectUpdated(it)
@@ -313,7 +325,7 @@ class VideoAgentOrchestrator(
         current = outcome.first
         val job = outcome.second
         if (job.status == CloudRunStatus.COMPLETED_FAILURE) {
-            error(job.diagnosticsMessage ?: "Cloud render job failed. Inspect run logs in Cloud & Keys.")
+            error(job.diagnosticsMessage ?: "Cloud render job failed. Inspect run logs in Engine.")
         }
         current
     }
@@ -330,6 +342,9 @@ class VideoAgentOrchestrator(
         project: ForgeProject,
         toolCall: LlmToolCall,
         gitHubConfig: GitHubConfig,
+        hasCommittedInRun: Boolean = false,
+        cloudBundleSyncProvider: ((ForgeProject, String) -> Pair<Map<String, String>, Map<String, String>>?)? = null,
+        onCommitted: () -> Unit = {},
         onLiveProjectUpdate: (ForgeProject) -> Unit,
         onStatusUpdate: (String) -> Unit
     ): ToolExecOutput {
@@ -552,26 +567,39 @@ class VideoAgentOrchestrator(
                 if (!gitHubConfig.isConfigured()) {
                     return ToolExecOutput(
                         project,
-                        "GitHub repository is not configured. Ask the user to add GitHub PAT + owner/repo in Cloud & Keys.",
+                        "GitHub repository is not configured. Ask the user to add GitHub PAT + owner/repo in Engine.",
                         "GitHub not configured",
                         isError = true
                     )
                 }
                 val msg = args.str("commitMessage") ?: "forge: autonomous video update"
-                val commitRes = gitHubClient.commitWorkspaceAtomically(
-                    config = gitHubConfig,
-                    workspaceFiles = project.files,
-                    attachments = project.attachments,
-                    commitMessage = msg
-                )
+                val runJobId = "fg_${System.currentTimeMillis().toString().takeLast(7)}_${UUID.randomUUID().toString().take(4)}"
+                val bundle = cloudBundleSyncProvider?.invoke(project, runJobId)
+                val commitRes = if (bundle != null) {
+                    gitHubClient.commitCloudBundleAtomically(
+                        config = gitHubConfig,
+                        textFiles = bundle.first,
+                        base64Files = bundle.second,
+                        attachments = project.attachments,
+                        commitMessage = msg
+                    )
+                } else {
+                    gitHubClient.commitWorkspaceAtomically(
+                        config = gitHubConfig,
+                        workspaceFiles = project.files,
+                        attachments = project.attachments,
+                        commitMessage = msg
+                    )
+                }
                 if (commitRes.isFailure) {
                     val err = commitRes.exceptionOrNull()?.message ?: "Commit failed"
                     ToolExecOutput(project, "GitHub commit error: $err", "Commit failed", isError = true)
                 } else {
+                    onCommitted()
                     val sha = commitRes.getOrThrow()
                     ToolExecOutput(
                         updatedProject = project,
-                        toolOutputForLlm = "Committed ${project.files.size} files + ${project.attachments.size} assets to ${gitHubConfig.repoSlug()}@${gitHubConfig.branch} (commit ${sha.take(7)}).",
+                        toolOutputForLlm = "Committed ${project.files.size} files + ${project.attachments.size} assets (+ job_spec/skills) to ${gitHubConfig.repoSlug()}@${gitHubConfig.branch} (commit ${sha.take(7)}).",
                         summary = "Committed ${sha.take(7)} to ${gitHubConfig.branch}"
                     )
                 }
@@ -586,11 +614,32 @@ class VideoAgentOrchestrator(
                         isError = true
                     )
                 }
+                val jobId = "fg_${System.currentTimeMillis().toString().takeLast(7)}_${UUID.randomUUID().toString().take(4)}"
+                if (!hasCommittedInRun && cloudBundleSyncProvider != null) {
+                    val bundle = cloudBundleSyncProvider.invoke(project, jobId)
+                    if (bundle != null) {
+                        val autoCommitRes = gitHubClient.commitCloudBundleAtomically(
+                            config = gitHubConfig,
+                            textFiles = bundle.first,
+                            base64Files = bundle.second,
+                            attachments = project.attachments,
+                            commitMessage = "forge: sync prompt & workspace before render ($jobId)"
+                        )
+                        if (autoCommitRes.isFailure) {
+                            val err = autoCommitRes.exceptionOrNull()?.message ?: "Auto-sync commit failed"
+                            return ToolExecOutput(project, "GitHub commit error before render: $err", "Sync failed", isError = true)
+                        }
+                        onCommitted()
+                    }
+                }
                 val compId = args.str("compositionId") ?: project.compositionId
+                val resolvedTopic = project.lastPrompt.ifBlank { project.storyboard?.title ?: project.name }
                 val (updatedProj, finalJob) = executeCloudRenderAndPoll(
                     project = project,
                     compositionId = compId,
                     gitHubConfig = gitHubConfig,
+                    presetJobId = jobId,
+                    topic = resolvedTopic,
                     onProjectUpdated = onLiveProjectUpdate,
                     onStatus = onStatusUpdate
                 )
@@ -681,6 +730,9 @@ class VideoAgentOrchestrator(
         current = upsertJob(current, job)
         onProjectUpdated(current)
 
+        val resolvedPrompt = topic.trim()
+            .ifBlank { project.lastPrompt.trim() }
+            .ifBlank { project.storyboard?.title ?: project.name }
         val dispatchInputs = mapOf(
             "job_id" to jobId,
             "workspace_dir" to gitHubConfig.workspaceDir.trim('/'),
@@ -690,7 +742,9 @@ class VideoAgentOrchestrator(
             "crf" to project.crf.toString(),
             "fps" to project.fps.toString(),
             "width" to project.aspectRatio.width.toString(),
-            "height" to project.aspectRatio.height.toString()
+            "height" to project.aspectRatio.height.toString(),
+            "prompt" to resolvedPrompt,
+            "duration_sec" to project.durationSec.toString()
         )
 
         val dispatchTimeMs = System.currentTimeMillis()
@@ -707,6 +761,7 @@ class VideoAgentOrchestrator(
         }
 
         // Wait briefly for GitHub to register the workflow run
+        val knownRunIds = project.renderJobs.mapNotNull { it.runId }.toSet()
         var matchedRunId: Long? = null
         for (attempt in 1..15) {
             delay(3000)
@@ -714,7 +769,7 @@ class VideoAgentOrchestrator(
             val runs = gitHubClient.listWorkflowRuns(gitHubConfig, perPage = 10).getOrDefault(emptyList())
             val candidate = runs.firstOrNull { run ->
                 val createdMs = runCatching { Instant.parse(run.createdAt).toEpochMilli() }.getOrDefault(0L)
-                createdMs >= dispatchTimeMs - 20_000L
+                run.id !in knownRunIds && createdMs >= dispatchTimeMs - 20_000L
             }
             if (candidate != null) {
                 matchedRunId = candidate.id
@@ -835,24 +890,73 @@ You create and edit videos using Remotion (React + TypeScript) and FFmpeg, execu
 Workflow rules:
 1. Inspect workspace files first if unsure of current code (`inspect_workspace` / `read_file`).
 2. Plan a concise multi-scene storyboard (`plan_storyboard`) early so the user sees live visual timeline previews immediately.
-3. Write clean, strictly typed Remotion v4 TSX (`src/Root.tsx`, `src/Composition.tsx`, or modular `src/scenes/*.tsx`).
-   - Use ONLY browser-safe Remotion APIs (`AbsoluteFill`, `Sequence`, `Series`, `useCurrentFrame`, `useVideoConfig`, `spring`, `interpolate`, `Img`, `Video`, `Audio`, `staticFile`).
+3. Write clean, strictly typed Remotion v4 TSX (`src/Root.tsx`, `src/MainVideo.tsx`, or modular `src/scenes/*.tsx`).
+   - Use ONLY browser-safe Remotion APIs (`AbsoluteFill`, `Sequence`, `Series`, `useCurrentFrame`, `useVideoConfig`, `spring`, `interpolate`, `Img`, `OffthreadVideo`, `Video`, `Audio`, `staticFile`).
    - Never import Node-only modules (`fs`, `child_process`, `path`) inside `src/`.
    - Ensure `src/Root.tsx` registers `<Composition id="${project.compositionId}" ... durationInFrames={...} fps={${project.fps}} width={${project.aspectRatio.width}} height={${project.aspectRatio.height}} />`.
 4. Configure post-processing or clip edits via `update_ffmpeg_pipeline` (trimming, speed ramping, color grading, fade in/out, loudnorm, SRT burned-in captions).
 5. Always run `run_static_check` after editing files and fix any errors before committing.
-6. ${if (gitHubConfig.isConfigured()) "GitHub is connected (${gitHubConfig.repoSlug()}). Call `commit_workspace_to_github`, then `trigger_cloud_render`, then `inspect_render_result`. If `trigger_cloud_render` returns TypeScript/Remotion/FFmpeg diagnostics, diagnose the root cause, fix the file, re-validate, recommit, and re-render." else "GitHub is NOT connected yet. Do NOT fail; complete steps 1-5 cleanly and inform the user they can connect GitHub in Cloud & Keys to execute the cloud render."}
+6. ${if (gitHubConfig.isConfigured()) "GitHub is connected (${gitHubConfig.repoSlug()}). Call `commit_workspace_to_github`, then `trigger_cloud_render`, then `inspect_render_result`. If `trigger_cloud_render` returns TypeScript/Remotion/FFmpeg diagnostics, diagnose the root cause, fix the file, re-validate, recommit, and re-render." else "GitHub is NOT connected yet. Do NOT fail; complete steps 1-5 cleanly and inform the user they can connect GitHub in Engine to execute the cloud render."}
 """.trimIndent()
 
-    private fun buildContextualUserPrompt(project: ForgeProject, prompt: String): String {
+    private fun buildInitialConversation(
+        priorMessages: List<AgentMessage>,
+        currentPrompt: String
+    ): MutableList<LlmTurnMessage> {
+        val turns = mutableListOf<LlmTurnMessage>()
+        val recent = priorMessages
+            .filter { it.role == MessageRole.USER || it.role == MessageRole.ASSISTANT }
+            .filter { it.content.isNotBlank() }
+            .takeLast(6)
+
+        recent.forEach { msg ->
+            when (msg.role) {
+                MessageRole.USER -> {
+                    val last = turns.lastOrNull()
+                    if (last is LlmTurnMessage.User) {
+                        turns[turns.lastIndex] = LlmTurnMessage.User("${last.text}\n${msg.content}")
+                    } else {
+                        turns += LlmTurnMessage.User(msg.content)
+                    }
+                }
+                MessageRole.ASSISTANT -> {
+                    // Gemini requires user/model alternation starting with a user turn.
+                    if (turns.isNotEmpty()) {
+                        val last = turns.lastOrNull()
+                        if (last is LlmTurnMessage.Assistant) {
+                            turns[turns.lastIndex] = last.copy(text = "${last.text}\n${msg.content}")
+                        } else {
+                            turns += LlmTurnMessage.Assistant(text = msg.content)
+                        }
+                    }
+                }
+                MessageRole.SYSTEM_EVENT -> Unit
+            }
+        }
+
+        val last = turns.lastOrNull()
+        if (last is LlmTurnMessage.User) {
+            turns[turns.lastIndex] = LlmTurnMessage.User("${last.text}\n\n$currentPrompt")
+        } else {
+            turns += LlmTurnMessage.User(currentPrompt)
+        }
+        return turns
+    }
+
+    private fun buildContextualUserPrompt(
+        project: ForgeProject,
+        prompt: String,
+        directorContextNote: String = ""
+    ): String {
         val attached = if (project.attachments.isEmpty()) {
             "No local media files attached."
         } else {
             "Attached media assets (accessible via repo path): " +
                 project.attachments.joinToString { "${it.displayName} -> ${it.repoRelativePath} (${it.kind})" }
         }
+        val contextSection = if (directorContextNote.isNotBlank()) "\n$directorContextNote" else ""
         return """
-            |User request: $prompt
+            |User request: $prompt$contextSection
             |
             |Target spec: ${project.aspectRatio.width}x${project.aspectRatio.height} (${project.aspectRatio.label}), ${project.fps}fps, ${project.durationSec}s, mode=${project.renderMode.cliValue}, codec=${project.codec.cliValue}.
             |$attached
@@ -868,7 +972,7 @@ Workflow rules:
                 "${args.str("title") ?: "Storyboard"} ($count scenes)"
             }
             "commit_workspace_to_github" -> args.str("commitMessage") ?: "Commit workspace"
-            "trigger_cloud_render" -> "Composition: ${args.str("compositionId") ?: "MainVideo"}"
+            "trigger_cloud_render" -> "Composition: ${args.str("compositionId") ?: "Main"}"
             else -> tc.name
         }
     }

@@ -463,7 +463,7 @@ private fun MonitorAndPlayerContent(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 ElasticClayButton(
-                    onClick = { viewModel.launchFullCloudPipeline(project.name) },
+                    onClick = { viewModel.launchFullCloudPipeline("") },
                     enabled = !uiState.isDispatchingRender,
                     containerColor = ForgeColors.MoltenOrange,
                     modifier = Modifier.weight(1f)

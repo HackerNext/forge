@@ -8,8 +8,10 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.forge.studio.data.remote.llm.GeminiLlmClient
 import com.forge.studio.domain.model.AiConfig
 import com.forge.studio.domain.model.CloudEngineSettings
+import com.forge.studio.domain.model.LlmProvider
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -40,9 +42,17 @@ class SettingsDataStore(private val context: Context) {
 
     val aiConfigFlow: Flow<AiConfig> = context.forgeDataStore.data.map { prefs ->
         val decrypted = decryptString(prefs[KEY_AI_CONFIG])
-        if (decrypted.isNullOrBlank()) AiConfig()
-        else runCatching { json.decodeFromString<AiConfig>(decrypted) }
-            .getOrElse { AiConfig() }
+        if (decrypted.isNullOrBlank()) {
+            AiConfig()
+        } else {
+            val loaded = runCatching { json.decodeFromString<AiConfig>(decrypted) }
+                .getOrElse { AiConfig() }
+            if (loaded.provider == LlmProvider.GEMINI) {
+                loaded.copy(model = GeminiLlmClient.normalizeModelId(loaded.model))
+            } else {
+                loaded
+            }
+        }
     }
 
     suspend fun loadEngineSettings(): CloudEngineSettings = engineSettingsFlow.first()

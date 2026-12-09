@@ -320,7 +320,10 @@ class GitHubActionsClient {
     private fun normalizeConfig(config: GitHubConfig): GitHubConfig = config.copy(
         token = config.token.trim(),
         owner = config.owner.trim(),
-        repo = config.repo.trim()
+        repo = config.repo.trim(),
+        branch = config.branch.trim().ifBlank { "main" },
+        workflowFile = config.workflowFile.trim().ifBlank { "forge-render.yml" },
+        workspaceDir = config.workspaceDir.trim().ifBlank { "remotion-engine" }
     )
 
     private suspend fun createUserRepository(config: GitHubConfig): GitHubRepoResponse {
@@ -481,10 +484,47 @@ class GitHubActionsClient {
     ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             require(config.isConfigured()) { "GitHub configuration incomplete." }
-            val branch = config.branch.ifBlank { "main" }
-            val url = "$API_BASE/repos/${config.owner}/${config.repo}/actions/workflows/${config.workflowFile}/dispatches"
-            val body = json.encodeToString(GitHubWorkflowDispatchRequest(ref = branch, inputs = inputs))
-            executeRaw(apiRequest(url, config.token).post(body.toRequestBody(jsonMediaType)).build())
+            val trimmedConfig = normalizeConfig(config)
+            val url =
+                "$API_BASE/repos/${trimmedConfig.owner}/${trimmedConfig.repo}/actions/workflows/${trimmedConfig.workflowFile}/dispatches"
+            var activeInputs = inputs
+            var retriedExtraInputsAfter422 = false
+
+            val maxAttempts = 5
+            for (attempt in 1..maxAttempts) {
+                val body = json.encodeToString(GitHubWorkflowDispatchRequest(ref = trimmedConfig.branch, inputs = activeInputs))
+                val req = apiRequest(url, trimmedConfig.token).post(body.toRequestBody(jsonMediaType)).build()
+                var ok = false
+                var code = 0
+                var bodyStr = ""
+                apiClient.newCall(req).execute().use { resp ->
+                    ok = resp.isSuccessful
+                    code = resp.code
+                    if (!ok) bodyStr = resp.body?.string().orEmpty()
+                }
+                if (ok) return@runCatching Unit
+                if (code == 404 && attempt < maxAttempts) {
+                    delay(1500)
+                    continue
+                }
+                if (code == 422 && bodyStr.contains("Unexpected inputs", ignoreCase = true) && attempt < maxAttempts) {
+                    if (!retriedExtraInputsAfter422) {
+                        retriedExtraInputsAfter422 = true
+                        delay(1500)
+                        continue
+                    } else if ("prompt" in activeInputs || "duration_sec" in activeInputs) {
+                        activeInputs = activeInputs - "prompt" - "duration_sec"
+                        continue
+                    }
+                }
+                val hint = when (code) {
+                    403 -> " (ensure GitHub token has 'workflow' & 'repo' scopes)"
+                    404 -> " (workflow '${trimmedConfig.workflowFile}' not found on ${trimmedConfig.repoSlug()}@${trimmedConfig.branch}; run Bootstrap / Sync Engine)"
+                    422 -> " (workflow_dispatch ref/inputs rejected)"
+                    else -> ""
+                }
+                error("GitHub API $code on ${req.url.encodedPath}$hint: ${bodyStr.take(400)}")
+            }
             Unit
         }
     }
@@ -493,17 +533,19 @@ class GitHubActionsClient {
         withContext(Dispatchers.IO) {
             runCatching {
                 require(config.isConfigured()) { "GitHub configuration incomplete." }
+                val trimmedConfig = normalizeConfig(config)
                 val url =
-                    "$API_BASE/repos/${config.owner}/${config.repo}/actions/workflows/${config.workflowFile}/runs?per_page=$perPage"
-                executeJson<GitHubWorkflowRunsResponse>(apiRequest(url, config.token).get().build()).workflowRuns
+                    "$API_BASE/repos/${trimmedConfig.owner}/${trimmedConfig.repo}/actions/workflows/${trimmedConfig.workflowFile}/runs?per_page=$perPage"
+                executeJson<GitHubWorkflowRunsResponse>(apiRequest(url, trimmedConfig.token).get().build()).workflowRuns
             }
         }
 
     suspend fun getRunJobs(config: GitHubConfig, runId: Long): Result<List<CloudJobStep>> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val url = "$API_BASE/repos/${config.owner}/${config.repo}/actions/runs/$runId/jobs"
-                val resp = executeJson<GitHubJobsResponse>(apiRequest(url, config.token).get().build())
+                val trimmedConfig = normalizeConfig(config)
+                val url = "$API_BASE/repos/${trimmedConfig.owner}/${trimmedConfig.repo}/actions/runs/$runId/jobs"
+                val resp = executeJson<GitHubJobsResponse>(apiRequest(url, trimmedConfig.token).get().build())
                 resp.jobs.flatMap { job ->
                     job.steps.map { step ->
                         CloudJobStep(
@@ -520,12 +562,13 @@ class GitHubActionsClient {
     suspend fun getRunPrimaryJobLogs(config: GitHubConfig, runId: Long): Result<String> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val jobsUrl = "$API_BASE/repos/${config.owner}/${config.repo}/actions/runs/$runId/jobs"
-                val jobsResp = executeJson<GitHubJobsResponse>(apiRequest(jobsUrl, config.token).get().build())
+                val trimmedConfig = normalizeConfig(config)
+                val jobsUrl = "$API_BASE/repos/${trimmedConfig.owner}/${trimmedConfig.repo}/actions/runs/$runId/jobs"
+                val jobsResp = executeJson<GitHubJobsResponse>(apiRequest(jobsUrl, trimmedConfig.token).get().build())
                 val jobId = jobsResp.jobs.firstOrNull()?.id ?: error("No jobs found for run $runId")
-                val logUrl = "$API_BASE/repos/${config.owner}/${config.repo}/actions/jobs/$jobId/logs"
+                val logUrl = "$API_BASE/repos/${trimmedConfig.owner}/${trimmedConfig.repo}/actions/jobs/$jobId/logs"
 
-                noRedirectClient.newCall(apiRequest(logUrl, config.token).get().build()).execute().use { resp ->
+                noRedirectClient.newCall(apiRequest(logUrl, trimmedConfig.token).get().build()).execute().use { resp ->
                     if (resp.code in listOf(301, 302, 303, 307, 308)) {
                         val redirectUrl = resp.header("Location") ?: error("Missing log redirect URL")
                         downloadClient.newCall(Request.Builder().url(redirectUrl).get().build()).execute().use { logResp ->
@@ -548,8 +591,9 @@ class GitHubActionsClient {
         destDir: File
     ): Result<ExtractedArtifactResult> = withContext(Dispatchers.IO) {
         runCatching {
-            val url = "$API_BASE/repos/${config.owner}/${config.repo}/actions/runs/$runId/artifacts"
-            val artifactsResp = executeJson<GitHubArtifactsResponse>(apiRequest(url, config.token).get().build())
+            val trimmedConfig = normalizeConfig(config)
+            val url = "$API_BASE/repos/${trimmedConfig.owner}/${trimmedConfig.repo}/actions/runs/$runId/artifacts"
+            val artifactsResp = executeJson<GitHubArtifactsResponse>(apiRequest(url, trimmedConfig.token).get().build())
             val targetArtifact = artifactsResp.artifacts.firstOrNull {
                 !it.expired && it.name == "forge-render-$jobId"
             } ?: artifactsResp.artifacts.firstOrNull { !it.expired }
@@ -559,7 +603,7 @@ class GitHubActionsClient {
             val zipFile = File(destDir, "artifact.zip")
 
             noRedirectClient.newCall(
-                apiRequest(targetArtifact.archiveDownloadUrl, config.token).get().build()
+                apiRequest(targetArtifact.archiveDownloadUrl, trimmedConfig.token).get().build()
             ).execute().use { resp ->
                 when {
                     resp.code in listOf(301, 302, 303, 307, 308) -> {
@@ -589,8 +633,9 @@ class GitHubActionsClient {
 
     suspend fun cancelWorkflowRun(config: GitHubConfig, runId: Long): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            val url = "$API_BASE/repos/${config.owner}/${config.repo}/actions/runs/$runId/cancel"
-            executeRaw(apiRequest(url, config.token).post("".toRequestBody(null)).build())
+            val trimmedConfig = normalizeConfig(config)
+            val url = "$API_BASE/repos/${trimmedConfig.owner}/${trimmedConfig.repo}/actions/runs/$runId/cancel"
+            executeRaw(apiRequest(url, trimmedConfig.token).post("".toRequestBody(null)).build())
             Unit
         }
     }

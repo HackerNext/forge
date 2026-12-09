@@ -2,7 +2,7 @@
 """
 Forge Autonomous Cloud Video Director (forge_agent.py)
 Two-Stage Gemini Director + Edge-TTS + Procedural/Pexels B-Roll + FFmpeg Audio Mastering + Remotion QA Loop:
-  1. plan            - Stage A: Gemini 2.5 Flash JSON storyboard (clean_narration + 4-6 typed visual scenes)
+  1. plan            - Stage A: Runtime-discovered Gemini Flash/Pro JSON storyboard (clean_narration + 4-6 typed visual scenes)
   2. assets          - edge-tts / ElevenLabs voiceover + captions.json + Pexels/FFmpeg B-roll + FFmpeg BGM & SFX
   3. ffmpeg_cut      - Rough-cut silence removal, -16 LUFS loudnorm, and sidechaincompress BGM ducking
   4. remotion_render - Stage B: Gemini Remotion TSX codegen + 3-try tsc compile-fix loop + draft.mp4 render
@@ -161,63 +161,230 @@ def _extract_json_object(raw: str | None) -> dict[str, Any] | None:
     return None
 
 
+PREFERRED_GEMINI_MODELS = [
+    "gemini-3-flash-preview",
+    "gemini-3.1-pro-preview",
+    "gemini-2.5-flash-latest",
+    "gemini-3.8-flash",
+    "gemini-4-hydrogen",
+    "gemini-4-neon",
+    "gemini-3-flash",
+    "gemini-3-pro",
+    "gemini-3.5-flash-lite",
+    "gemini-2.5-flash",
+    "gemini-2.5-pro",
+]
+_RESOLVED_GEMINI_MODEL: str | None = None
+_DISCOVERED_GEMINI_MODELS: list[str] | None = None
+
+
+def _save_stage_diagnostics(stage: str, message: str, exit_code: int = 1) -> None:
+    try:
+        save_json(
+            OUT_DIR / "diagnostics.json",
+            {"stage": stage, "exitCode": exit_code, "message": message[-8000:]},
+        )
+    except Exception:
+        pass
+
+
+def _resolve_job_prompt(job_spec: dict[str, Any]) -> str:
+    env_prompt = os.environ.get("INPUT_PROMPT", "").strip()
+    if env_prompt:
+        return env_prompt
+    spec_prompt = str(job_spec.get("prompt") or "").strip()
+    if spec_prompt:
+        return spec_prompt
+    spec_topic = str(job_spec.get("topic") or "").strip()
+    if spec_topic:
+        return spec_topic
+    return "Autonomous AI Video Creation with Forge"
+
+
+def _resolve_job_duration(job_spec: dict[str, Any]) -> int:
+    for raw in (
+        os.environ.get("INPUT_DURATION_SEC", "").strip(),
+        os.environ.get("FORGE_DURATION_SEC", "").strip(),
+        job_spec.get("durationSec"),
+        job_spec.get("duration_sec"),
+    ):
+        if raw not in (None, ""):
+            try:
+                val = int(float(str(raw)))
+                if val > 0:
+                    return val
+            except (TypeError, ValueError):
+                pass
+    return 20
+
+
+def _normalize_gemini_model(raw: str | None) -> str:
+    candidate = (raw or "").strip()
+    if candidate.lower().startswith("models/"):
+        candidate = candidate[len("models/") :].strip()
+    if not candidate or " " in candidate or not candidate.lower().startswith("gemini-"):
+        return ""
+    return candidate
+
+
+def _is_non_text_gemini_model(model_id: str) -> bool:
+    lower = model_id.lower()
+    return any(
+        tok in lower
+        for tok in ("embedding", "imagen", "veo", "aqa", "tts", "live", "native-audio", "robotics", "image")
+    )
+
+
+def _rank_discovered_models(available: list[str]) -> list[str]:
+    prioritized: list[str] = []
+    for pref in PREFERRED_GEMINI_MODELS:
+        if pref in available and pref not in prioritized:
+            prioritized.append(pref)
+    remaining_flash_pro = [
+        m for m in available
+        if m not in prioritized and ("flash" in m.lower() or "pro" in m.lower())
+    ]
+    remaining_other = [
+        m for m in available
+        if m not in prioritized and m not in remaining_flash_pro
+    ]
+    return prioritized + remaining_flash_pro + remaining_other
+
+
+def _discover_gemini_models(api_key: str) -> list[str]:
+    global _DISCOVERED_GEMINI_MODELS
+    if _DISCOVERED_GEMINI_MODELS is not None:
+        return _DISCOVERED_GEMINI_MODELS
+
+    list_url = f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}"
+    try:
+        resp = requests.get(list_url, timeout=25)
+    except Exception as exc:
+        print(f"[forge_agent] Gemini ListModels request warning: {exc}", file=sys.stderr)
+        _DISCOVERED_GEMINI_MODELS = []
+        return []
+
+    if not resp.ok:
+        raise RuntimeError(
+            f"Gemini ListModels failed with HTTP {resp.status_code}: {resp.text}"
+        )
+
+    models = resp.json().get("models", [])
+    available: list[str] = []
+    for m in models:
+        name = str(m.get("name") or "").removeprefix("models/").strip()
+        methods = m.get("supportedGenerationMethods") or []
+        if (
+            name.lower().startswith("gemini-")
+            and "generateContent" in methods
+            and not _is_non_text_gemini_model(name)
+        ):
+            available.append(name)
+
+    ranked = _rank_discovered_models(available)
+    print(f"[forge_agent] Discovered {len(ranked)} active Gemini models: {ranked[:10]}", flush=True)
+    _DISCOVERED_GEMINI_MODELS = ranked
+    return ranked
+
+
 def call_gemini(
     prompt: str,
     media_parts: list[dict[str, Any]] | None = None,
     response_mime: str = "application/json",
-    model: str = "gemini-2.5-flash",
+    model: str | None = None,
     temperature: float = 0.4,
     max_output_tokens: int = 16384,
-) -> str | None:
+) -> str:
+    global _RESOLVED_GEMINI_MODEL
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
-        print("[forge_agent] GEMINI_API_KEY is not set in environment.", file=sys.stderr)
-        return None
+        raise RuntimeError("GEMINI_API_KEY is not set in environment; cannot invoke Gemini API.")
 
     parts: list[dict[str, Any]] = [{"text": prompt}]
     if media_parts:
         parts.extend(media_parts)
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
-    gen_cfg: dict[str, Any] = {
-        "temperature": temperature,
-        "maxOutputTokens": max_output_tokens,
-    }
-    if response_mime:
-        gen_cfg["responseMimeType"] = response_mime
+    discovered = _discover_gemini_models(api_key)
+    candidates: list[str] = []
+    explicit = _normalize_gemini_model(model or os.environ.get("GEMINI_MODEL", ""))
+    if _RESOLVED_GEMINI_MODEL:
+        candidates.append(_RESOLVED_GEMINI_MODEL)
+    if explicit and explicit not in candidates and (not discovered or explicit in discovered):
+        candidates.append(explicit)
+    for m in discovered:
+        if m not in candidates:
+            candidates.append(m)
+    if not candidates:
+        candidates = list(PREFERRED_GEMINI_MODELS)
 
-    payload: dict[str, Any] = {
-        "contents": [{"role": "user", "parts": parts}],
-        "generationConfig": gen_cfg,
-    }
+    tried: list[str] = []
+    errors: list[str] = []
 
-    for attempt in range(1, 4):
-        try:
-            resp = requests.post(url, json=payload, timeout=150)
-            if resp.status_code in {429, 500, 502, 503, 504} and attempt < 3:
-                wait_s = attempt * 3
-                print(f"[forge_agent] Gemini HTTP {resp.status_code}; retrying in {wait_s}s...", file=sys.stderr)
-                time.sleep(wait_s)
-                continue
-            if not resp.ok:
-                print(f"[forge_agent] Gemini API error {resp.status_code}: {resp.text[:500]}", file=sys.stderr)
-                return None
-            data = resp.json()
-            candidates = data.get("candidates", [])
-            if not candidates:
-                print(f"[forge_agent] Gemini returned 0 candidates: {str(data)[:300]}", file=sys.stderr)
-                return None
-            out_parts = candidates[0].get("content", {}).get("parts", [])
-            text_chunks = [p["text"] for p in out_parts if "text" in p and not p.get("thought")]
-            result = "\n".join(text_chunks).strip()
-            return result or None
-        except Exception as exc:
-            if attempt < 3:
-                time.sleep(attempt * 2)
-                continue
-            print(f"[forge_agent] Gemini call exception: {exc}", file=sys.stderr)
-            return None
-    return None
+    for candidate in candidates:
+        if candidate in tried:
+            continue
+        tried.append(candidate)
+
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{candidate}:generateContent?key={api_key}"
+        gen_cfg: dict[str, Any] = {"maxOutputTokens": max_output_tokens}
+        if "flash-lite" not in candidate.lower():
+            gen_cfg["temperature"] = temperature
+        if response_mime:
+            gen_cfg["responseMimeType"] = response_mime
+
+        payload: dict[str, Any] = {
+            "contents": [{"role": "user", "parts": parts}],
+            "generationConfig": gen_cfg,
+        }
+
+        for attempt in range(1, 4):
+            try:
+                resp = requests.post(url, json=payload, timeout=150)
+                if resp.status_code in {429, 500, 502, 503, 504} and attempt < 3:
+                    wait_s = attempt * 3
+                    print(f"[forge_agent] Gemini HTTP {resp.status_code} ({candidate}); retrying in {wait_s}s...", file=sys.stderr)
+                    time.sleep(wait_s)
+                    continue
+                if resp.status_code == 400 and "temperature" in gen_cfg and "temperature" in resp.text.lower():
+                    gen_cfg.pop("temperature", None)
+                    resp = requests.post(url, json=payload, timeout=150)
+                if not resp.ok:
+                    err_line = f"[{candidate}] HTTP {resp.status_code}: {resp.text}"
+                    errors.append(err_line)
+                    print(f"[forge_agent] Gemini API error {err_line[:600]}", file=sys.stderr)
+                    break
+
+                data = resp.json()
+                candidates_out = data.get("candidates", [])
+                if not candidates_out:
+                    err_line = f"[{candidate}] 0 candidates returned: {json.dumps(data)[:500]}"
+                    errors.append(err_line)
+                    print(f"[forge_agent] {err_line}", file=sys.stderr)
+                    break
+                out_parts = candidates_out[0].get("content", {}).get("parts", [])
+                text_chunks = [p["text"] for p in out_parts if "text" in p and not p.get("thought")]
+                result = "\n".join(text_chunks).strip()
+                if not result:
+                    finish_reason = candidates_out[0].get("finishReason", "unknown")
+                    err_line = f"[{candidate}] Empty text response (finishReason={finish_reason})"
+                    errors.append(err_line)
+                    print(f"[forge_agent] {err_line}", file=sys.stderr)
+                    break
+
+                _RESOLVED_GEMINI_MODEL = candidate
+                print(f"[forge_agent] Gemini call succeeded using model='{candidate}'.", flush=True)
+                return result
+            except Exception as exc:
+                if attempt < 3:
+                    time.sleep(attempt * 2)
+                    continue
+                err_line = f"[{candidate}] Exception: {exc}"
+                errors.append(err_line)
+                print(f"[forge_agent] Gemini call exception ({candidate}): {exc}", file=sys.stderr)
+                break
+
+    detail = "\n".join(errors) if errors else "No generateContent models responded."
+    raise RuntimeError(f"All Gemini models failed ({tried}). Exact API errors:\n{detail}")
 
 
 def encode_media_inline_parts(paths: list[Path], max_bytes: int = 12 * 1024 * 1024) -> list[dict[str, Any]]:
@@ -279,7 +446,7 @@ def _sanitize_narration(raw_script: str, topic: str) -> str:
     return text
 
 
-def _normalize_storyboard(raw_sb: dict[str, Any] | None, topic: str, duration_sec: int, brand_kit: dict[str, Any], staged_files: list[Path]) -> dict[str, Any]:
+def _normalize_storyboard(raw_sb: dict[str, Any], topic: str, duration_sec: int, brand_kit: dict[str, Any], staged_files: list[Path]) -> dict[str, Any]:
     allowed_visuals = {"kinetic_hook", "svg_diagram", "split_comparison", "broll_hud", "takeaway_list"}
     allowed_sfx = {"bass_drop", "whoosh", "pop", "riser"}
     allowed_styles = {"nebula", "starfield", "grid", "wave", "particles"}
@@ -288,102 +455,11 @@ def _normalize_storyboard(raw_sb: dict[str, Any] | None, topic: str, duration_se
     subject = _distill_topic_phrase(topic)
     staged_videos = [f"staging/{p.name}" for p in staged_files if p.suffix.lower() in {".mp4", ".mov", ".webm", ".mkv"}]
 
-    if raw_sb and isinstance(raw_sb.get("scenes"), list) and len(raw_sb["scenes"]) >= 3:
-        raw_scenes = raw_sb["scenes"][:6]
-        if len(raw_scenes) == 3:
-            raw_scenes.append(
-                {
-                    "id": "scene_4",
-                    "headline": "BUILT FOR RETENTION",
-                    "subtext": brand_kit.get("watermarkLabel", "FORGE STUDIO"),
-                    "duration_sec": max(3.0, round(duration_sec * 0.22, 2)),
-                    "visual_type": "takeaway_list",
-                    "broll_query": "dark neon technology",
-                    "broll_style": "grid",
-                    "camera_motion": "parallax-up",
-                    "sfx_cue": "pop",
-                }
-            )
-    else:
-        beat = round(max(3.2, duration_sec / 5.0), 2)
-        raw_scenes = [
-            {
-                "id": "scene_1",
-                "headline": "STOP MANUAL TIMELINES",
-                "subtext": subject[:54],
-                "duration_sec": beat,
-                "visual_type": "kinetic_hook",
-                "visual_spec": {"metric": "10X", "metric_label": "FASTER PRODUCTION"},
-                "broll_query": "futuristic neon studio",
-                "broll_style": "nebula",
-                "camera_motion": "punch-in",
-                "sfx_cue": "bass_drop",
-                "staged_clip": staged_videos[0] if staged_videos else "",
-            },
-            {
-                "id": "scene_2",
-                "headline": "CODE DRIVES MOTION",
-                "subtext": "Spring physics and frame-accurate SVGs",
-                "duration_sec": beat,
-                "visual_type": "svg_diagram",
-                "visual_spec": {"diagram_label": "AUTONOMOUS PIPELINE", "nodes": ["PLAN", "VOICE", "MOTION", "QA"]},
-                "broll_query": "abstract digital circuit",
-                "broll_style": "grid",
-                "camera_motion": "ken-burns-in",
-                "sfx_cue": "whoosh",
-                "staged_clip": staged_videos[1 % len(staged_videos)] if staged_videos else "",
-            },
-            {
-                "id": "scene_3",
-                "headline": "OLD WAY VS FORGE",
-                "subtext": "Manual keyframes vs declarative React scenes",
-                "duration_sec": beat,
-                "visual_type": "split_comparison",
-                "visual_spec": {
-                    "left_title": "MANUAL EDIT",
-                    "left_points": ["Slow keyframing", "Flat templates"],
-                    "right_title": "FORGE ENGINE",
-                    "right_points": ["Spring physics", "Auto-ducked mix"],
-                },
-                "broll_query": "dark abstract light waves",
-                "broll_style": "wave",
-                "camera_motion": "ken-burns-out",
-                "sfx_cue": "pop",
-                "staged_clip": "",
-            },
-            {
-                "id": "scene_4",
-                "headline": "LIVE AUDIO & B-ROLL",
-                "subtext": "Word-synced captions with ducked synth bed",
-                "duration_sec": beat,
-                "visual_type": "broll_hud",
-                "visual_spec": {"metric": "-16 LUFS", "metric_label": "BROADCAST MASTER"},
-                "broll_query": "dark cinematic studio lights",
-                "broll_style": "starfield",
-                "camera_motion": "parallax-up",
-                "sfx_cue": "riser",
-                "staged_clip": "",
-            },
-            {
-                "id": "scene_5",
-                "headline": "SHIP EVERY CUT",
-                "subtext": brand_kit.get("watermarkLabel", "FORGE STUDIO"),
-                "duration_sec": max(3.0, round(duration_sec - 4 * beat, 2)),
-                "visual_type": "takeaway_list",
-                "visual_spec": {
-                    "items": [
-                        "Natural neural voiceover & word timing",
-                        "Custom Remotion spring & SVG visuals",
-                        "3-frame Vision QA before delivery",
-                    ]
-                },
-                "broll_query": "minimal dark architecture",
-                "broll_style": "particles",
-                "camera_motion": "ken-burns-in",
-                "sfx_cue": "bass_drop",
-                "staged_clip": "",
-            },
-        ]
+    scenes_in = raw_sb.get("scenes") if isinstance(raw_sb, dict) else None
+    if not isinstance(scenes_in, list) or len(scenes_in) == 0:
+        raise RuntimeError("Gemini Stage A returned storyboard with 0 scenes.")
+
+    raw_scenes = scenes_in[:6]
 
     narration_raw = (raw_sb or {}).get("clean_narration") or (raw_sb or {}).get("narration_script") or ""
     clean_narration = _sanitize_narration(narration_raw, topic)
@@ -474,12 +550,20 @@ def stage_plan() -> None:
     brand_kit = load_json(ENGINE_DIR / "brand" / "brand_kit.json", {})
     skills_text = collect_armed_skills()
 
-    topic = str(job_spec.get("topic") or "Autonomous AI Video Creation with Forge")
+    topic = _resolve_job_prompt(job_spec)
     mode = str(job_spec.get("mode") or os.environ.get("FORGE_RENDER_MODE") or "autonomous")
-    duration_sec = int(job_spec.get("duration_sec") or 20)
+    duration_sec = _resolve_job_duration(job_spec)
     width = int(job_spec.get("width") or os.environ.get("FORGE_WIDTH") or 1080)
     height = int(job_spec.get("height") or os.environ.get("FORGE_HEIGHT") or 1920)
     fps = int(job_spec.get("fps") or os.environ.get("FORGE_FPS") or 30)
+    title_hint = str(job_spec.get("title") or "").strip()
+    active_skills = job_spec.get("activeSkills") or []
+
+    print(
+        f"[forge_agent] Stage A planning: prompt='{topic[:120]}' | duration={duration_sec}s | "
+        f"canvas={width}x{height}@{fps}fps | activeSkills={active_skills}",
+        flush=True,
+    )
 
     staging_dir = PUBLIC_DIR / "staging"
     staged_files = sorted(staging_dir.glob("*")) if staging_dir.exists() else []
@@ -498,6 +582,8 @@ Obey ALL active SKILL.md rules and the Brand Kit below.
 
 === JOB SPEC ===
 Mode: {mode}
+Project Title: {title_hint or "Untitled"}
+Active Skills: {active_skills}
 User Topic / Prompt: {topic}
 Canvas: {width}x{height} @ {fps}fps
 Target Duration: {duration_sec} seconds (~{target_words} spoken words)
@@ -543,12 +629,18 @@ Return STRICT JSON matching this schema:
   ]
 }}
 """
-    raw = call_gemini(prompt, media_parts=media_parts, response_mime="application/json")
-    raw_sb = _extract_json_object(raw)
-    if raw_sb is None:
-        print("[forge_agent] Warning: Gemini Stage A unavailable or returned non-JSON; using clean distilled fallback.")
+    try:
+        raw = call_gemini(prompt, media_parts=media_parts, response_mime="application/json")
+        raw_sb = _extract_json_object(raw)
+        if not raw_sb or not isinstance(raw_sb.get("scenes"), list) or len(raw_sb["scenes"]) == 0:
+            raise RuntimeError(
+                f"Gemini Stage A returned invalid or empty storyboard JSON:\n{raw[:1200]}"
+            )
+        storyboard = _normalize_storyboard(raw_sb, topic, duration_sec, brand_kit, staged_files)
+    except Exception as exc:
+        _save_stage_diagnostics("plan", str(exc))
+        raise
 
-    storyboard = _normalize_storyboard(raw_sb, topic, duration_sec, brand_kit, staged_files)
     _persist_storyboard(storyboard)
     print(
         f"[forge_agent] Stage A plan complete: {len(storyboard['scenes'])} scenes, "
@@ -975,10 +1067,10 @@ def stage_assets() -> None:
 
     script = str(storyboard.get("clean_narration") or storyboard.get("narration_script") or "")
     if not script.strip():
-        script = _sanitize_narration("", str(job_spec.get("topic") or "autonomous video production"))
+        script = _sanitize_narration("", _resolve_job_prompt(job_spec))
 
     voice = str(job_spec.get("voice") or "en-US-AndrewNeural")
-    duration_sec = float(job_spec.get("duration_sec") or 20)
+    duration_sec = float(_resolve_job_duration(job_spec))
     width = int(job_spec.get("width") or os.environ.get("FORGE_WIDTH") or 1080)
     height = int(job_spec.get("height") or os.environ.get("FORGE_HEIGHT") or 1920)
     fps = int(job_spec.get("fps") or os.environ.get("FORGE_FPS") or 30)
@@ -1192,663 +1284,6 @@ def stage_ffmpeg_cut() -> None:
 # ---------------------------------------------------------------------------
 # STAGE 4: STAGE B — CUSTOM REMOTION TSX CODEGEN + COMPILE-FIX LOOP
 # ---------------------------------------------------------------------------
-def _build_default_root_tsx(width: int, height: int, fps: int, total_frames: int, composition_id: str = "Main") -> str:
-    return f"""import React from 'react';
-import {{ Composition }} from 'remotion';
-import {{ MainVideo }} from './MainVideo';
-
-export const RemotionRoot: React.FC = () => {{
-  return (
-    <>
-      <Composition
-        id="{composition_id}"
-        component={{MainVideo}}
-        durationInFrames={{{total_frames}}}
-        fps={{{fps}}}
-        width={{{width}}}
-        height={{{height}}}
-      />
-    </>
-  );
-}};
-"""
-
-
-def _build_default_main_video_tsx(brand_kit: dict[str, Any]) -> str:
-    primary = str(brand_kit.get("primaryHex", "#FF6B4A")).replace("'", "")
-    accent = str(brand_kit.get("accentHex", "#38BDF8")).replace("'", "")
-    bg = str(brand_kit.get("backgroundHex", "#090B12")).replace("'", "")
-    watermark = str(brand_kit.get("watermarkLabel", "FORGE STUDIO")).replace("'", "")
-    font_family = str(brand_kit.get("fontFamily", "Inter")).replace("'", "")
-    return f"""import React from 'react';
-import {{
-  AbsoluteFill,
-  Audio,
-  OffthreadVideo,
-  Sequence,
-  interpolate,
-  spring,
-  staticFile,
-  useCurrentFrame,
-  useVideoConfig,
-}} from 'remotion';
-import storyboardRaw from './storyboard.json';
-import captionsRaw from '../public/captions.json';
-import manifestRaw from '../public/assets_manifest.json';
-
-interface CaptionWord {{
-  word: string;
-  startSec: number;
-  endSec: number;
-}}
-
-interface VisualSpec {{
-  metric?: string;
-  metric_label?: string;
-  diagram_label?: string;
-  nodes?: string[];
-  items?: string[];
-  left_title?: string;
-  left_points?: string[];
-  right_title?: string;
-  right_points?: string[];
-}}
-
-interface StoryScene {{
-  id: string;
-  start_sec: number;
-  duration_sec: number;
-  headline: string;
-  subtext?: string;
-  visual_type?: string;
-  visual_spec?: VisualSpec;
-  camera_motion?: string;
-  sfx_cue?: string;
-  broll_file?: string;
-}}
-
-interface StoryboardData {{
-  title: string;
-  has_voiceover?: boolean;
-  has_bgm?: boolean;
-  scenes: StoryScene[];
-}}
-
-interface ManifestEntry {{
-  sceneId: string;
-  clipPath: string;
-  sfxPath?: string;
-}}
-
-const PRIMARY = '{primary}';
-const ACCENT = '{accent}';
-const BG = '{bg}';
-const WATERMARK = '{watermark}';
-const FONT_STACK = "'{font_family}', 'Inter', system-ui, -apple-system, sans-serif";
-
-const easeOutExpo = (x: number): number => (x >= 1 ? 1 : 1 - Math.pow(2, -10 * x));
-
-const KineticCaptions: React.FC<{{ isPortrait: boolean }}> = ({{ isPortrait }}) => {{
-  const frame = useCurrentFrame();
-  const {{ fps }} = useVideoConfig();
-  const currentSec = frame / fps;
-  const words = captionsRaw as CaptionWord[];
-  if (!words || words.length === 0) return null;
-
-  let activeIdx = words.findIndex((w) => currentSec >= w.startSec && currentSec <= w.endSec + 0.16);
-  if (activeIdx < 0) {{
-    for (let i = words.length - 1; i >= 0; i--) {{
-      if (words[i].startSec <= currentSec) {{
-        activeIdx = i;
-        break;
-      }}
-    }}
-  }}
-  if (activeIdx < 0) return null;
-
-  const chunkSize = 4;
-  const chunkStart = Math.floor(activeIdx / chunkSize) * chunkSize;
-  const chunkWords = words.slice(chunkStart, chunkStart + chunkSize);
-
-  return (
-    <div
-      style={{{{
-        position: 'absolute',
-        bottom: isPortrait ? 168 : 72,
-        left: 0,
-        right: 0,
-        display: 'flex',
-        justifyContent: 'center',
-        pointerEvents: 'none',
-        zIndex: 20,
-      }}}}
-    >
-      <div
-        style={{{{
-          maxWidth: '86%',
-          display: 'flex',
-          flexWrap: 'wrap',
-          justifyContent: 'center',
-          alignItems: 'center',
-          gap: '8px 14px',
-          padding: '16px 26px',
-          borderRadius: 24,
-          backgroundColor: 'rgba(9, 11, 18, 0.80)',
-          border: '1px solid rgba(255, 255, 255, 0.18)',
-          boxShadow: '0 16px 40px rgba(0, 0, 0, 0.55)',
-        }}}}
-      >
-        {{chunkWords.map((w, idx) => {{
-          const globalIdx = chunkStart + idx;
-          const isCurrent = globalIdx === activeIdx;
-          const spoken = globalIdx <= activeIdx;
-          return (
-            <span
-              key={{`${{w.startSec}}-${{idx}}`}}
-              style={{{{
-                color: isCurrent ? PRIMARY : spoken ? '#F8FAFC' : '#94A3B8',
-                fontSize: isPortrait ? (isCurrent ? 44 : 38) : (isCurrent ? 38 : 34),
-                fontWeight: 900,
-                lineHeight: 1.15,
-                letterSpacing: -0.4,
-                wordBreak: 'break-word',
-                overflowWrap: 'anywhere',
-                textAlign: 'center',
-                transform: isCurrent ? 'scale(1.07)' : 'scale(1)',
-                textShadow: isCurrent ? `0 0 24px ${{PRIMARY}}66` : 'none',
-              }}}}
-            >
-              {{w.word}}
-            </span>
-          );
-        }})}}
-      </div>
-    </div>
-  );
-}};
-
-const AnimatedSvgDiagram: React.FC<{{ spec?: VisualSpec; accent: string; index: number }}> = ({{ spec, accent, index }}) => {{
-  const frame = useCurrentFrame();
-  const {{ fps }} = useVideoConfig();
-  const nodes = spec?.nodes && spec.nodes.length >= 2 ? spec.nodes.slice(0, 4) : ['PLAN', 'VOICE', 'MOTION', 'QA'];
-  const sweep = interpolate(frame, [0, 48], [0, 1], {{ extrapolateLeft: 'clamp', extrapolateRight: 'clamp' }});
-  const orbitDeg = (frame * 1.4) % 360;
-  const gradId = `forgePipeGrad-${{index}}`;
-
-  return (
-    <div style={{{{ width: '100%', maxWidth: 820, marginTop: 28, display: 'flex', flexDirection: 'column', alignItems: 'center' }}}}>
-      <svg width="780" height="280" viewBox="0 0 780 280" style={{{{ maxWidth: '100%', height: 'auto' }}}}>
-        <defs>
-          <linearGradient id={{gradId}} x1="0%" y1="0%" x2="100%" y2="0%">
-            <stop offset="0%" stopColor={{PRIMARY}} />
-            <stop offset="100%" stopColor={{ACCENT}} />
-          </linearGradient>
-        </defs>
-        <line
-          x1="90"
-          y1="140"
-          x2={{90 + 600 * sweep}}
-          y2="140"
-          stroke={{`url(#${{gradId}})`}}
-          strokeWidth="6"
-          strokeLinecap="round"
-        />
-        {{nodes.map((label, i) => {{
-          const cx = 90 + (i * 600) / Math.max(1, nodes.length - 1);
-          const nodeSpring = spring({{ frame: Math.max(0, frame - i * 6), fps, config: {{ damping: 14, stiffness: 130 }} }});
-          const r = 46 * (0.4 + 0.6 * nodeSpring);
-          const strokeDash = 2 * Math.PI * 56;
-          return (
-            <g key={{label}} opacity={{nodeSpring}}>
-              <circle
-                cx={{cx}}
-                cy="140"
-                r="56"
-                fill="none"
-                stroke={{i % 2 === 0 ? PRIMARY : ACCENT}}
-                strokeWidth="2.5"
-                strokeDasharray={{`${{strokeDash * 0.65}} ${{strokeDash}}`}}
-                transform={{`rotate(${{orbitDeg + i * 45}} ${{cx}} 140)`}}
-                opacity="0.7"
-              />
-              <circle cx={{cx}} cy="140" r={{r}} fill="rgba(15, 23, 42, 0.92)" stroke={{accent}} strokeWidth="3" />
-              <text
-                x={{cx}}
-                y="146"
-                fill="#F8FAFC"
-                fontSize="16"
-                fontWeight="800"
-                textAnchor="middle"
-                fontFamily="Inter, system-ui, sans-serif"
-              >
-                {{label.slice(0, 9).toUpperCase()}}
-              </text>
-            </g>
-          );
-        }})}}
-      </svg>
-    </div>
-  );
-}};
-
-const SplitComparisonGraphic: React.FC<{{ spec?: VisualSpec }}> = ({{ spec }}) => {{
-  const frame = useCurrentFrame();
-  const {{ fps }} = useVideoConfig();
-  const leftSpring = spring({{ frame, fps, config: {{ damping: 15, stiffness: 120 }} }});
-  const rightSpring = spring({{ frame: Math.max(0, frame - 8), fps, config: {{ damping: 14, stiffness: 130 }} }});
-  const leftTitle = spec?.left_title || 'MANUAL EDIT';
-  const rightTitle = spec?.right_title || 'FORGE AI';
-  const leftPts = spec?.left_points && spec.left_points.length > 0 ? spec.left_points.slice(0, 3) : ['Slow timelines', 'Static templates'];
-  const rightPts = spec?.right_points && spec.right_points.length > 0 ? spec.right_points.slice(0, 3) : ['Spring physics', 'Ducked mix + QA'];
-
-  return (
-    <div style={{{{ width: '100%', maxWidth: 860, display: 'flex', gap: 20, marginTop: 28, justifyContent: 'center' }}}}>
-      <div
-        style={{{{
-          flex: 1,
-          padding: '24px 22px',
-          borderRadius: 24,
-          backgroundColor: 'rgba(15, 23, 42, 0.78)',
-          border: '1px solid rgba(255,255,255,0.14)',
-          opacity: leftSpring,
-          transform: `translateX(${{(1 - leftSpring) * -32}}px)`,
-          textAlign: 'left',
-        }}}}
-      >
-        <div style={{{{ color: '#94A3B8', fontSize: 20, fontWeight: 800, letterSpacing: 2, marginBottom: 12 }}}}>{{leftTitle}}</div>
-        {{leftPts.map((pt, idx) => (
-          <div key={{idx}} style={{{{ color: '#CBD5E1', fontSize: 26, fontWeight: 600, marginBottom: 8, wordBreak: 'break-word' }}}}>
-            ✕ {{pt}}
-          </div>
-        ))}}
-      </div>
-      <div
-        style={{{{
-          flex: 1,
-          padding: '24px 22px',
-          borderRadius: 24,
-          backgroundColor: 'rgba(15, 23, 42, 0.88)',
-          border: `2px solid ${{ACCENT}}`,
-          boxShadow: `0 12px 32px ${{ACCENT}}28`,
-          opacity: rightSpring,
-          transform: `translateX(${{(1 - rightSpring) * 32}}px)`,
-          textAlign: 'left',
-        }}}}
-      >
-        <div style={{{{ color: ACCENT, fontSize: 20, fontWeight: 800, letterSpacing: 2, marginBottom: 12 }}}}>{{rightTitle}}</div>
-        {{rightPts.map((pt, idx) => (
-          <div key={{idx}} style={{{{ color: '#F8FAFC', fontSize: 26, fontWeight: 700, marginBottom: 8, wordBreak: 'break-word' }}}}>
-            ✓ {{pt}}
-          </div>
-        ))}}
-      </div>
-    </div>
-  );
-}};
-
-const BrollHudGraphic: React.FC<{{ spec?: VisualSpec; accent: string }}> = ({{ spec, accent }}) => {{
-  const frame = useCurrentFrame();
-  const {{ fps }} = useVideoConfig();
-  const bars = [0.45, 0.82, 0.65, 0.94, 0.58, 0.88, 0.72, 0.96, 0.62, 0.78];
-  const cardSpring = spring({{ frame: Math.max(0, frame - 6), fps, config: {{ damping: 14, stiffness: 125 }} }});
-  const metric = spec?.metric || '60 FPS';
-  const label = spec?.metric_label || 'TELEMETRY LOCK';
-
-  return (
-    <div
-      style={{{{
-        width: '100%',
-        maxWidth: 780,
-        marginTop: 28,
-        padding: '22px 26px',
-        borderRadius: 24,
-        backgroundColor: 'rgba(9, 11, 18, 0.78)',
-        border: `1px solid ${{accent}}66`,
-        opacity: cardSpring,
-        transform: `translateY(${{(1 - cardSpring) * 24}}px)`,
-      }}}}
-    >
-      <div style={{{{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}}}>
-        <span style={{{{ color: accent, fontSize: 20, fontWeight: 800, letterSpacing: 2 }}}}>{{label}}</span>
-        <span style={{{{ color: '#F8FAFC', fontSize: 32, fontWeight: 900 }}}}>{{metric}}</span>
-      </div>
-      <svg width="700" height="84" viewBox="0 0 700 84" style={{{{ width: '100%', height: 'auto' }}}}>
-        {{bars.map((baseH, idx) => {{
-          const wave = 0.5 + 0.5 * Math.sin(frame * 0.22 + idx * 0.75);
-          const h = Math.max(14, Math.round(74 * baseH * (0.45 + 0.55 * wave)));
-          return (
-            <rect
-              key={{idx}}
-              x={{idx * 70 + 8}}
-              y={{80 - h}}
-              width="48"
-              height={{h}}
-              rx="8"
-              fill={{idx % 2 === 0 ? PRIMARY : ACCENT}}
-              opacity="0.9"
-            />
-          );
-        }})}}
-      </svg>
-    </div>
-  );
-}};
-
-const TakeawayListGraphic: React.FC<{{ spec?: VisualSpec; accent: string }}> = ({{ spec, accent }}) => {{
-  const frame = useCurrentFrame();
-  const {{ fps }} = useVideoConfig();
-  const items = spec?.items && spec.items.length > 0
-    ? spec.items.slice(0, 3)
-    : ['Clean spoken narration', 'Custom spring motion', 'Auto-ducked audio mix'];
-
-  return (
-    <div style={{{{ width: '100%', maxWidth: 820, marginTop: 26, display: 'flex', flexDirection: 'column', gap: 14 }}}}>
-      {{items.map((item, idx) => {{
-        const s = spring({{ frame: Math.max(0, frame - idx * 7), fps, config: {{ damping: 14, stiffness: 130 }} }});
-        return (
-          <div
-            key={{idx}}
-            style={{{{
-              display: 'flex',
-              alignItems: 'center',
-              gap: 16,
-              padding: '16px 22px',
-              borderRadius: 18,
-              backgroundColor: 'rgba(15, 23, 42, 0.84)',
-              border: `1px solid ${{accent}}55`,
-              opacity: s,
-              transform: `translateY(${{(1 - s) * 26}}px)`,
-              textAlign: 'left',
-            }}}}
-          >
-            <div
-              style={{{{
-                width: 34,
-                height: 34,
-                borderRadius: 999,
-                backgroundColor: idx % 2 === 0 ? PRIMARY : ACCENT,
-                color: '#090B12',
-                fontSize: 20,
-                fontWeight: 900,
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                flexShrink: 0,
-              }}}}
-            >
-              {{idx + 1}}
-            </div>
-            <span style={{{{ color: '#F8FAFC', fontSize: 28, fontWeight: 700, wordBreak: 'break-word', overflowWrap: 'anywhere' }}}}>
-              {{item}}
-            </span>
-          </div>
-        );
-      }})}}
-    </div>
-  );
-}};
-
-const HookClockBadge: React.FC<{{ spec?: VisualSpec; accent: string }}> = ({{ spec, accent }}) => {{
-  const frame = useCurrentFrame();
-  const {{ fps }} = useVideoConfig();
-  const pop = spring({{ frame: Math.max(0, frame - 6), fps, config: {{ damping: 13, stiffness: 140 }} }});
-  const sweepDeg = interpolate(frame, [0, 60], [0, 360], {{ extrapolateRight: 'extend' }});
-  const metric = spec?.metric || 'AI';
-  const label = spec?.metric_label || 'DIRECTOR ACTIVE';
-
-  return (
-    <div style={{{{ marginTop: 28, display: 'flex', alignItems: 'center', gap: 22, padding: '16px 26px', borderRadius: 24, backgroundColor: 'rgba(9,11,18,0.78)', border: `1px solid ${{accent}}66`, opacity: pop, transform: `scale(${{0.9 + 0.1 * pop}})` }}}}>
-      <svg width="86" height="86" viewBox="0 0 86 86">
-        <circle cx="43" cy="43" r="36" fill="none" stroke="rgba(255,255,255,0.16)" strokeWidth="6" />
-        <circle
-          cx="43"
-          cy="43"
-          r="36"
-          fill="none"
-          stroke={{accent}}
-          strokeWidth="6"
-          strokeDasharray="140 230"
-          strokeLinecap="round"
-          transform={{`rotate(${{sweepDeg}} 43 43)`}}
-        />
-        <line x1="43" y1="43" x2="43" y2="20" stroke="#F8FAFC" strokeWidth="4" strokeLinecap="round" transform={{`rotate(${{sweepDeg * 0.5}} 43 43)`}} />
-      </svg>
-      <div style={{{{ textAlign: 'left' }}}}>
-        <div style={{{{ color: accent, fontSize: 40, fontWeight: 900, lineHeight: 1 }}}}>{{metric}}</div>
-        <div style={{{{ color: '#CBD5E1', fontSize: 18, fontWeight: 700, letterSpacing: 2, marginTop: 4 }}}}>{{label}}</div>
-      </div>
-    </div>
-  );
-}};
-
-const SceneView: React.FC<{{ scene: StoryScene; clipPath: string; index: number; isPortrait: boolean }}> = ({{
-  scene,
-  clipPath,
-  index,
-  isPortrait,
-}}) => {{
-  const frame = useCurrentFrame();
-  const {{ fps, durationInFrames }} = useVideoConfig();
-
-  const enter = spring({{ frame, fps, config: {{ damping: 14, stiffness: 125, mass: 0.9 }} }});
-  const expo = easeOutExpo(Math.min(1, frame / 20));
-  const exitAlpha = interpolate(frame, [Math.max(1, durationInFrames - 8), durationInFrames], [1, 0], {{
-    extrapolateLeft: 'clamp',
-    extrapolateRight: 'clamp',
-  }});
-
-  const motion = scene.camera_motion || 'ken-burns-in';
-  const brollScale = motion === 'ken-burns-out'
-    ? interpolate(frame, [0, Math.max(1, durationInFrames)], [1.14, 1.0])
-    : motion === 'punch-in'
-      ? interpolate(frame, [0, Math.min(18, durationInFrames), durationInFrames], [1.0, 1.12, 1.18])
-      : interpolate(frame, [0, Math.max(1, durationInFrames)], [1.0, 1.12]);
-  const brollTranslateY = motion === 'parallax-up'
-    ? interpolate(frame, [0, Math.max(1, durationInFrames)], [18, -18])
-    : 0;
-
-  const accentColor = index % 2 === 0 ? PRIMARY : ACCENT;
-  const vtype = scene.visual_type || 'kinetic_hook';
-
-  return (
-    <AbsoluteFill style={{{{ opacity: exitAlpha, overflow: 'hidden' }}}}>
-      {{clipPath ? (
-        <AbsoluteFill style={{{{ transform: `scale(${{brollScale}}) translateY(${{brollTranslateY}}px)`, opacity: 0.56 }}}}>
-          <OffthreadVideo
-            src={{staticFile(clipPath)}}
-            muted
-            style={{{{ width: '100%', height: '100%', objectFit: 'cover' }}}}
-          />
-        </AbsoluteFill>
-      ) : null}}
-
-      <AbsoluteFill
-        style={{{{
-          background: `linear-gradient(180deg, rgba(9,11,18,0.68) 0%, rgba(9,11,18,0.42) 45%, rgba(9,11,18,0.86) 100%)`,
-          pointerEvents: 'none',
-        }}}}
-      />
-
-      <AbsoluteFill
-        style={{{{
-          justifyContent: 'center',
-          alignItems: 'center',
-          paddingLeft: 56,
-          paddingRight: 56,
-          paddingTop: isPortrait ? 130 : 64,
-          paddingBottom: isPortrait ? 310 : 170,
-        }}}}
-      >
-        <div
-          style={{{{
-            width: '100%',
-            maxWidth: '90%',
-            display: 'flex',
-            flexDirection: 'column',
-            alignItems: 'center',
-            textAlign: 'center',
-            opacity: enter,
-            transform: `translateY(${{(1 - expo) * 44}}px) scale(${{0.93 + enter * 0.07}})`,
-          }}}}
-        >
-          <div
-            style={{{{
-              display: 'inline-block',
-              padding: '8px 22px',
-              borderRadius: 999,
-              border: `2px solid ${{accentColor}}`,
-              color: accentColor,
-              fontSize: 21,
-              fontWeight: 800,
-              letterSpacing: 3,
-              marginBottom: 20,
-              backgroundColor: 'rgba(9, 11, 18, 0.72)',
-            }}}}
-          >
-            {{`0${{index + 1}} · ${{vtype.split('_').join(' ').toUpperCase()}}`}}
-          </div>
-
-          <h1
-            style={{{{
-              color: '#F8FAFC',
-              fontSize: isPortrait ? 74 : 68,
-              fontWeight: 900,
-              lineHeight: 1.06,
-              margin: 0,
-              maxWidth: '92%',
-              wordBreak: 'break-word',
-              overflowWrap: 'anywhere',
-              textShadow: '0 10px 32px rgba(0, 0, 0, 0.72)',
-            }}}}
-          >
-            {{scene.headline}}
-          </h1>
-
-          {{scene.subtext ? (
-            <p
-              style={{{{
-                color: '#E2E8F0',
-                fontSize: isPortrait ? 32 : 28,
-                fontWeight: 500,
-                lineHeight: 1.3,
-                marginTop: 16,
-                marginBottom: 0,
-                maxWidth: '86%',
-                wordBreak: 'break-word',
-                overflowWrap: 'anywhere',
-                opacity: interpolate(frame, [6, 18], [0, 1], {{ extrapolateLeft: 'clamp', extrapolateRight: 'clamp' }}),
-              }}}}
-            >
-              {{scene.subtext}}
-            </p>
-          ) : null}}
-
-          {{vtype === 'svg_diagram' && <AnimatedSvgDiagram spec={{scene.visual_spec}} accent={{accentColor}} index={{index}} />}}
-          {{vtype === 'split_comparison' && <SplitComparisonGraphic spec={{scene.visual_spec}} />}}
-          {{vtype === 'broll_hud' && <BrollHudGraphic spec={{scene.visual_spec}} accent={{accentColor}} />}}
-          {{vtype === 'takeaway_list' && <TakeawayListGraphic spec={{scene.visual_spec}} accent={{accentColor}} />}}
-          {{vtype === 'kinetic_hook' && <HookClockBadge spec={{scene.visual_spec}} accent={{accentColor}} />}}
-        </div>
-      </AbsoluteFill>
-    </AbsoluteFill>
-  );
-}};
-
-export const MainVideo: React.FC = () => {{
-  const frame = useCurrentFrame();
-  const {{ fps, durationInFrames, width, height }} = useVideoConfig();
-  const isPortrait = height >= width;
-  const sb = storyboardRaw as StoryboardData;
-  const manifest = manifestRaw as ManifestEntry[];
-  const scenes = sb.scenes || [];
-
-  const hasVoiceover = Boolean(sb.has_voiceover);
-  const hasBgm = Boolean(sb.has_bgm);
-
-  let cursor = 0;
-  const scheduled = scenes.map((scene, idx) => {{
-    const durFrames = Math.max(30, Math.round((scene.duration_sec || 4) * fps));
-    const from = cursor;
-    cursor += durFrames;
-    const m = manifest[idx];
-    const clipPath = m?.clipPath || scene.broll_file || '';
-    const sfxPath = m?.sfxPath || '';
-    return {{ scene, from, durFrames, clipPath, sfxPath }};
-  }});
-
-  const driftX = Math.sin(frame / 26) * 16;
-  const driftY = Math.cos(frame / 32) * 12;
-
-  return (
-    <AbsoluteFill style={{{{ backgroundColor: BG, fontFamily: FONT_STACK, overflow: 'hidden' }}}}>
-      {{hasVoiceover ? <Audio src={{staticFile('voiceover.mp3')}} volume={{1}} /> : null}}
-      {{hasBgm ? <Audio src={{staticFile('bgm.mp3')}} volume={{0.72}} /> : null}}
-
-      {{scheduled.map((item, idx) => (
-        <React.Fragment key={{item.scene.id || idx}}>
-          <Sequence from={{item.from}} durationInFrames={{item.durFrames}}>
-            <SceneView
-              scene={{item.scene}}
-              clipPath={{item.clipPath}}
-              index={{idx}}
-              isPortrait={{isPortrait}}
-            />
-          </Sequence>
-          {{item.sfxPath ? (
-            <Sequence from={{item.from}} durationInFrames={{Math.min(45, Math.max(15, item.durFrames))}}>
-              <Audio src={{staticFile(item.sfxPath)}} volume={{0.55}} />
-            </Sequence>
-          ) : null}}
-        </React.Fragment>
-      ))}}
-
-      <div
-        style={{{{
-          position: 'absolute',
-          inset: -80,
-          transform: `translate(${{driftX}}px, ${{driftY}}px)`,
-          background: `radial-gradient(circle at 50% 35%, ${{PRIMARY}}1F 0%, ${{ACCENT}}14 42%, rgba(0,0,0,0.48) 100%)`,
-          pointerEvents: 'none',
-          zIndex: 10,
-        }}}}
-      />
-
-      <div
-        style={{{{
-          position: 'absolute',
-          top: isPortrait ? 64 : 36,
-          left: 52,
-          padding: '9px 20px',
-          borderRadius: 999,
-          backgroundColor: 'rgba(9, 11, 18, 0.72)',
-          border: '1px solid rgba(255, 255, 255, 0.22)',
-          color: '#F8FAFC',
-          fontSize: 20,
-          fontWeight: 800,
-          letterSpacing: 3,
-          zIndex: 25,
-        }}}}
-      >
-        {{WATERMARK}}
-      </div>
-
-      <KineticCaptions isPortrait={{isPortrait}} />
-
-      <div style={{{{ position: 'absolute', top: 0, left: 0, right: 0, height: 8, backgroundColor: 'rgba(255,255,255,0.12)', zIndex: 30 }}}}>
-        <div
-          style={{{{
-            width: `${{interpolate(frame, [0, Math.max(1, durationInFrames - 1)], [0, 100])}}%`,
-            height: '100%',
-            background: `linear-gradient(90deg, ${{PRIMARY}}, ${{ACCENT}})`,
-          }}}}
-        />
-      </div>
-    </AbsoluteFill>
-  );
-}};
-"""
-
-
 def _verify_tsc() -> tuple[bool, str]:
     res = run_cmd(["npx", "tsc", "--noEmit"], cwd=ENGINE_DIR, check=False)
     output = (res.stdout + "\n" + res.stderr).strip()
@@ -1866,6 +1301,7 @@ def _validate_generated_tsx(root_tsx: str, main_tsx: str, composition_id: str) -
 
 
 def _request_gemini_tsx_codegen(
+    topic: str,
     storyboard: dict[str, Any],
     brand_kit: dict[str, Any],
     skills_text: str,
@@ -1874,15 +1310,18 @@ def _request_gemini_tsx_codegen(
     fps: int,
     total_frames: int,
     composition_id: str,
-) -> tuple[str, str] | None:
+) -> tuple[str, str]:
     captions_sample = (load_json(PUBLIC_DIR / "captions.json", []) or [])[:12]
     manifest = load_json(PUBLIC_DIR / "assets_manifest.json", []) or []
     available_broll = sorted(p.name for p in PUBLIC_DIR.glob("broll_*.mp4"))
     available_sfx = sorted(p.name for p in PUBLIC_DIR.glob("sfx_*.wav"))
 
     prompt = f"""
-You are Forge Director Stage B: an expert Remotion v4 + TypeScript Motion Engineer.
-Generate TWO complete, valid, STRICT-mode TypeScript React files (`src/Root.tsx` and `src/MainVideo.tsx`) tailored specifically to this video's topic, scenes, and visual metaphors.
+You are Forge Director Stage B: an elite Remotion v4 + TypeScript Motion Graphics Engineer.
+Author TWO complete, production-grade, STRICT-mode TypeScript React files (`src/Root.tsx` and `src/MainVideo.tsx`) crafted specifically for the user's prompt, storyboard scenes, and brand palette.
+
+=== USER PROMPT / TOPIC ===
+{topic}
 
 === ACTIVE SKILLS ===
 {skills_text[:5000]}
@@ -1905,14 +1344,22 @@ Generate TWO complete, valid, STRICT-mode TypeScript React files (`src/Root.tsx`
 === CANVAS & COMPOSITION REQUIREMENTS ===
 - `src/Root.tsx` MUST export `RemotionRoot` with `<Composition id="{composition_id}" component={{MainVideo}} durationInFrames={{{total_frames}}} fps={{{fps}}} width={{{width}}} height={{{height}}} />`.
 - `src/MainVideo.tsx` MUST export `export const MainVideo: React.FC`.
-- TypeScript `"strict": true` is enabled! Define explicit interfaces for ALL JSON imports and type EVERY callback parameter (NO implicit `any`).
+- TypeScript `"strict": true` is enabled! Define explicit interfaces for ALL JSON imports and type EVERY prop and callback parameter (NO implicit `any`).
 - Use ONLY standard Remotion v4 APIs imported from `'remotion'`:
-  `AbsoluteFill`, `Audio`, `OffthreadVideo`, `Sequence`, `Img`, `interpolate`, `spring`, `staticFile`, `useCurrentFrame`, `useVideoConfig`.
-  (Never import Node modules or uninstalled `@remotion/*` packages.)
-- Render each scene with custom animated `<svg>` graphics (charts, orbital clocks, node diagrams, HUD reticles, split comparison cards, takeaway checklists) directly matching the scene's `headline`, `subtext`, `visual_type`, and `visual_spec`.
-- Apply `spring()` physics and `interpolate()` transitions + Ken Burns scale on `<OffthreadVideo src={{staticFile(brollFile)}} muted />`.
-- Include `<Audio src={{staticFile('voiceover.mp3')}} />`, `<Audio src={{staticFile('bgm.mp3')}} volume={{0.72}} />`, and frame-accurate `<Sequence from={{sceneStartFrame}} durationInFrames={{...}}><Audio src={{staticFile(sfxFile)}} volume={{0.55}} /></Sequence>`.
-- Include centered word-by-word highlighted kinetic captions synced to `../public/captions.json`, clamped cleanly within `{width}x{height}` safe zones (`bottom: {168 if height >= width else 72}`), using `maxWidth: '86%'`, `wordBreak: 'break-word'`, `overflowWrap: 'anywhere'`, and `zIndex: 20` so text NEVER overflows or clips.
+  `AbsoluteFill`, `Audio`, `OffthreadVideo`, `Sequence`, `Series`, `Img`, `Easing`, `interpolate`, `random`, `spring`, `staticFile`, `useCurrentFrame`, `useVideoConfig`.
+  (Never import Node modules, `Math.random()`, or uninstalled `@remotion/*` packages.)
+
+=== BESPOKE MOTION, SVG/CANVAS, PARTICLES & CAPTIONS ===
+1. **Tailored Scene Visuals**: Do NOT render generic identical cards. Craft rich, bespoke animated components directly reflecting `{topic}` and each scene's `headline`, `subtext`, `visual_type`, and `visual_spec`:
+   - Custom animated `<svg>` illustrations & technical diagrams (draw-on paths via `strokeDasharray`/`strokeDashoffset`, glowing connected nodes, data flow pulses).
+   - Animated data charts / bar graphs / progress gauges / orbital clocks (`interpolate` + `spring` values driven by `frame`).
+   - Deterministic ambient **particle field** (20–36 particles positioned with Remotion's `random('particle-' + i)` and smoothly animated with `Math.sin`/`Math.cos` over `frame`) plus drifting radial lighting & optional synchronous `<canvas>` accent layer (`useRef` + `useEffect` drawing cleanly from `frame`).
+2. **Motion Craft**:
+   - Use `spring({{ frame, fps, config: {{ damping: 14, stiffness: 125, mass: 0.9 }} }})` and `Easing.out(Easing.exp)` for 3-property staggered entrances (`opacity`, `translateY`, `scale`), crisp 8–10 frame exits, and Ken Burns scale/pan on `<OffthreadVideo src={{staticFile(clipPath)}} muted />`.
+3. **Broadcast Audio & SFX**:
+   - Include `<Audio src={{staticFile('voiceover.mp3')}} volume={{1}} />`, `<Audio src={{staticFile('bgm.mp3')}} volume={{0.72}} />`, and frame-accurate `<Sequence from={{sceneStartFrame}} durationInFrames={{...}}><Audio src={{staticFile(sfxFile)}} volume={{0.55}} /></Sequence>`.
+4. **Kinetic Word-by-Word Captions**:
+   - Read `../public/captions.json` and render 3–4 word chunks with active-word spring scale + brand `PRIMARY` highlight/glow, strictly clamped within `{width}x{height}` safe zones (`bottom: {168 if height >= width else 72}`, `maxWidth: '86%'`, `wordBreak: 'break-word'`, `overflowWrap: 'anywhere'`, `zIndex: 20`).
 
 Return STRICT JSON with keys `"rootTsx"` and `"mainVideoTsx"` containing raw TypeScript strings:
 {{
@@ -1920,15 +1367,25 @@ Return STRICT JSON with keys `"rootTsx"` and `"mainVideoTsx"` containing raw Typ
   "mainVideoTsx": "..."
 }}
 """
-    raw = call_gemini(prompt, response_mime="application/json", max_output_tokens=24576)
-    parsed = _extract_json_object(raw)
-    if not parsed:
-        return None
-    root_tsx = _strip_code_fences(str(parsed.get("rootTsx") or ""))
-    main_tsx = _strip_code_fences(str(parsed.get("mainVideoTsx") or ""))
-    if not _validate_generated_tsx(root_tsx, main_tsx, composition_id):
-        return None
-    return root_tsx, main_tsx
+    last_raw = ""
+    for gen_attempt in range(1, 3):
+        raw = call_gemini(
+            prompt,
+            response_mime="application/json",
+            temperature=0.35 if gen_attempt == 1 else 0.15,
+            max_output_tokens=32768,
+        )
+        last_raw = raw
+        parsed = _extract_json_object(raw)
+        if parsed:
+            root_tsx = _strip_code_fences(str(parsed.get("rootTsx") or ""))
+            main_tsx = _strip_code_fences(str(parsed.get("mainVideoTsx") or ""))
+            if _validate_generated_tsx(root_tsx, main_tsx, composition_id):
+                return root_tsx, main_tsx
+
+    raise RuntimeError(
+        f"Gemini Stage B failed to produce valid Root.tsx / MainVideo.tsx JSON. Raw response snippet:\n{last_raw[:1200]}"
+    )
 
 
 def _request_gemini_tsx_fix(
@@ -1937,7 +1394,7 @@ def _request_gemini_tsx_fix(
     tsc_errors: str,
     composition_id: str,
     attempt: int,
-) -> tuple[str, str] | None:
+) -> tuple[str, str]:
     prompt = f"""
 Fix ALL TypeScript errors reported by `npx tsc --noEmit` (attempt {attempt}/3) under `"strict": true`.
 
@@ -1953,7 +1410,7 @@ Fix ALL TypeScript errors reported by `npx tsc --noEmit` (attempt {attempt}/3) u
 Rules:
 - Keep `<Composition id="{composition_id}" ... />` and `export const MainVideo: React.FC`.
 - Add explicit TypeScript interfaces and parameter types so `tsc --noEmit` passes with 0 errors.
-- Keep centered kinetic captions (`maxWidth: '86%'`, `wordBreak: 'break-word'`), `<OffthreadVideo>`, `<Audio>` tracks, and custom SVG scenes intact.
+- Keep centered kinetic captions (`maxWidth: '86%'`, `wordBreak: 'break-word'`), `<OffthreadVideo>`, `<Audio>` tracks, particle field, and custom SVG/Canvas scenes intact.
 
 Return STRICT JSON:
 {{
@@ -1961,14 +1418,14 @@ Return STRICT JSON:
   "mainVideoTsx": "..."
 }}
 """
-    raw = call_gemini(prompt, response_mime="application/json", temperature=0.2, max_output_tokens=24576)
+    raw = call_gemini(prompt, response_mime="application/json", temperature=0.2, max_output_tokens=32768)
     parsed = _extract_json_object(raw)
     if not parsed:
-        return None
+        raise RuntimeError(f"Gemini Stage B TSX fix attempt {attempt} returned invalid JSON:\n{raw[:1000]}")
     fixed_root = _strip_code_fences(str(parsed.get("rootTsx") or root_tsx))
     fixed_main = _strip_code_fences(str(parsed.get("mainVideoTsx") or main_tsx))
     if not _validate_generated_tsx(fixed_root, fixed_main, composition_id):
-        return None
+        raise RuntimeError(f"Gemini Stage B TSX fix attempt {attempt} failed Remotion structure validation.")
     return fixed_root, fixed_main
 
 
@@ -1980,76 +1437,93 @@ def stage_remotion_render(codec: str, crf: str, composition_id: str = "Main") ->
     storyboard = load_json(OUT_DIR / "storyboard.json") or load_json(SRC_DIR / "storyboard.json") or {}
     brand_kit = load_json(ENGINE_DIR / "brand" / "brand_kit.json", {})
 
+    topic = _resolve_job_prompt(job_spec)
     fps = int(job_spec.get("fps") or os.environ.get("FORGE_FPS") or 30)
     width = int(job_spec.get("width") or os.environ.get("FORGE_WIDTH") or 1080)
     height = int(job_spec.get("height") or os.environ.get("FORGE_HEIGHT") or 1920)
     total_sec = sum(float(s.get("duration_sec", 4.0)) for s in storyboard.get("scenes", [])) or float(
-        job_spec.get("duration_sec", 20)
+        _resolve_job_duration(job_spec)
     )
     total_frames = max(90, int(round(total_sec * fps)))
-
-    default_root = _build_default_root_tsx(width, height, fps, total_frames, composition_id)
-    default_main = _build_default_main_video_tsx(brand_kit)
 
     root_path = SRC_DIR / "Root.tsx"
     main_path = SRC_DIR / "MainVideo.tsx"
 
     if not storyboard.get("scenes"):
-        storyboard = _normalize_storyboard(None, str(job_spec.get("topic") or "Forge Video"), int(total_sec), brand_kit, [])
+        msg = "Missing storyboard scenes before Remotion render; Stage A must succeed first."
+        _save_stage_diagnostics("remotion_render", msg)
+        raise RuntimeError(msg)
     _persist_storyboard(storyboard)
     if not (PUBLIC_DIR / "captions.json").exists():
         save_json(PUBLIC_DIR / "captions.json", _fallback_captions(storyboard.get("clean_narration", ""), total_sec))
     if not (PUBLIC_DIR / "assets_manifest.json").exists():
         save_json(PUBLIC_DIR / "assets_manifest.json", [])
 
-    used_ai_codegen = False
-    if os.environ.get("GEMINI_API_KEY", "").strip():
-        skills_text = collect_armed_skills()
-        generated = _request_gemini_tsx_codegen(
-            storyboard=storyboard,
-            brand_kit=brand_kit,
-            skills_text=skills_text,
-            width=width,
-            height=height,
-            fps=fps,
-            total_frames=total_frames,
-            composition_id=composition_id,
-        )
-        if generated:
-            gen_root, gen_main = generated
+    used_custom_workspace = False
+    preserve_custom_tsx = bool(job_spec.get("preserve_custom_tsx", False))
+    try:
+        if preserve_custom_tsx and root_path.exists() and main_path.exists():
+            ok, tsc_err = _verify_tsc()
+            if ok:
+                used_custom_workspace = True
+                print("[forge_agent] Preserving custom workspace src/Root.tsx & src/MainVideo.tsx (tsc passed).")
+            else:
+                for retry in range(1, 4):
+                    print(f"[forge_agent] Custom TSX tsc error (fix attempt {retry}/3):\n{tsc_err[:1200]}")
+                    fixed_root, fixed_main = _request_gemini_tsx_fix(
+                        root_path.read_text(encoding="utf-8"),
+                        main_path.read_text(encoding="utf-8"),
+                        tsc_err,
+                        composition_id,
+                        retry,
+                    )
+                    root_path.write_text(fixed_root, encoding="utf-8")
+                    main_path.write_text(fixed_main, encoding="utf-8")
+                    ok, tsc_err = _verify_tsc()
+                    if ok:
+                        used_custom_workspace = True
+                        break
+                if not used_custom_workspace:
+                    raise RuntimeError(f"Custom workspace TSX failed tsc --noEmit after 3 fix attempts:\n{tsc_err[-2000:]}")
+
+        if not used_custom_workspace:
+            skills_text = collect_armed_skills()
+            gen_root, gen_main = _request_gemini_tsx_codegen(
+                topic=topic,
+                storyboard=storyboard,
+                brand_kit=brand_kit,
+                skills_text=skills_text,
+                width=width,
+                height=height,
+                fps=fps,
+                total_frames=total_frames,
+                composition_id=composition_id,
+            )
             root_path.write_text(gen_root, encoding="utf-8")
             main_path.write_text(gen_main, encoding="utf-8")
 
             ok, tsc_err = _verify_tsc()
             for retry in range(1, 4):
                 if ok:
-                    used_ai_codegen = True
                     break
                 print(f"[forge_agent] tsc error (fix attempt {retry}/3):\n{tsc_err[:1200]}")
-                fixed = _request_gemini_tsx_fix(
+                fixed_root, fixed_main = _request_gemini_tsx_fix(
                     root_path.read_text(encoding="utf-8"),
                     main_path.read_text(encoding="utf-8"),
                     tsc_err,
                     composition_id,
                     retry,
                 )
-                if not fixed:
-                    break
-                root_path.write_text(fixed[0], encoding="utf-8")
-                main_path.write_text(fixed[1], encoding="utf-8")
+                root_path.write_text(fixed_root, encoding="utf-8")
+                main_path.write_text(fixed_main, encoding="utf-8")
                 ok, tsc_err = _verify_tsc()
 
-            if ok:
-                used_ai_codegen = True
-                print("[forge_agent] Stage B custom Remotion TSX compiled cleanly.")
-
-    if not used_ai_codegen:
-        print("[forge_agent] Writing verified multi-scene motion-graphics fallback TSX.")
-        root_path.write_text(default_root, encoding="utf-8")
-        main_path.write_text(default_main, encoding="utf-8")
-        ok, tsc_err = _verify_tsc()
-        if not ok:
-            print(f"[forge_agent] Warning on fallback tsc check:\n{tsc_err}", file=sys.stderr)
+            if not ok:
+                raise RuntimeError(f"Stage B generated TSX failed tsc --noEmit after 3 fix attempts:\n{tsc_err[-2000:]}")
+            print("[forge_agent] Stage B custom Remotion TSX compiled cleanly.")
+    except Exception as exc:
+        _save_stage_diagnostics("remotion_render", str(exc))
+        raise
 
     draft_out = OUT_DIR / "draft.mp4"
     cmd = ["npx", "remotion", "render", "src/index.ts", composition_id, str(draft_out), f"--codec={codec}"]
@@ -2154,45 +1628,49 @@ Return STRICT JSON:
   "critique": "Exact actionable layout/contrast/timing fix instructions if needsFix is true, else empty string"
 }
 """
-        raw_qa = call_gemini(qa_prompt, media_parts=parts, response_mime="application/json", temperature=0.2)
-        parsed = _extract_json_object(raw_qa)
-        if parsed:
-            qa_report["needsFix"] = bool(parsed.get("needsFix", False))
-            qa_report["verdict"] = str(parsed.get("verdict") or qa_report["verdict"])
-            critique = str(parsed.get("critique") or qa_report["verdict"])
+        try:
+            raw_qa = call_gemini(qa_prompt, media_parts=parts, response_mime="application/json", temperature=0.2)
+            parsed = _extract_json_object(raw_qa)
+            if parsed:
+                qa_report["needsFix"] = bool(parsed.get("needsFix", False))
+                qa_report["verdict"] = str(parsed.get("verdict") or qa_report["verdict"])
+                critique = str(parsed.get("critique") or qa_report["verdict"])
 
-            if qa_report["needsFix"]:
-                main_path = SRC_DIR / "MainVideo.tsx"
-                root_path = SRC_DIR / "Root.tsx"
-                orig_main = main_path.read_text(encoding="utf-8")
-                root_tsx = root_path.read_text(encoding="utf-8") if root_path.exists() else ""
+                if qa_report["needsFix"]:
+                    main_path = SRC_DIR / "MainVideo.tsx"
+                    root_path = SRC_DIR / "Root.tsx"
+                    orig_main = main_path.read_text(encoding="utf-8")
+                    root_tsx = root_path.read_text(encoding="utf-8") if root_path.exists() else ""
 
-                patched = _request_gemini_qa_patch(orig_main, root_tsx, critique)
-                if patched and patched != orig_main:
-                    main_path.write_text(patched, encoding="utf-8")
-                    ok, tsc_err = _verify_tsc()
-                    for retry in range(1, 3):
-                        if ok:
-                            break
-                        fixed = _request_gemini_tsx_fix(root_tsx, main_path.read_text(encoding="utf-8"), tsc_err, composition_id, retry)
-                        if not fixed:
-                            break
-                        main_path.write_text(fixed[1], encoding="utf-8")
+                    patched = _request_gemini_qa_patch(orig_main, root_tsx, critique)
+                    if patched and patched != orig_main:
+                        main_path.write_text(patched, encoding="utf-8")
                         ok, tsc_err = _verify_tsc()
+                        for retry in range(1, 3):
+                            if ok:
+                                break
+                            fixed_root, fixed_main = _request_gemini_tsx_fix(
+                                root_tsx, main_path.read_text(encoding="utf-8"), tsc_err, composition_id, retry
+                            )
+                            main_path.write_text(fixed_main, encoding="utf-8")
+                            ok, tsc_err = _verify_tsc()
 
-                    if ok:
-                        cmd = ["npx", "remotion", "render", "src/index.ts", composition_id, str(final_path), f"--codec={codec}"]
-                        if codec != "gif":
-                            cmd.append(f"--crf={crf}")
-                        re_res = run_cmd(cmd, cwd=ENGINE_DIR, check=False)
-                        if re_res.returncode == 0 and final_path.exists():
-                            qa_report["patchApplied"] = True
-                            frames = _extract_qa_frames(final_path)
-                            qa_report["framesInspected"] = [f.name for f in frames]
+                        if ok:
+                            cmd = ["npx", "remotion", "render", "src/index.ts", composition_id, str(final_path), f"--codec={codec}"]
+                            if codec != "gif":
+                                cmd.append(f"--crf={crf}")
+                            re_res = run_cmd(cmd, cwd=ENGINE_DIR, check=False)
+                            if re_res.returncode == 0 and final_path.exists():
+                                qa_report["patchApplied"] = True
+                                frames = _extract_qa_frames(final_path)
+                                qa_report["framesInspected"] = [f.name for f in frames]
+                            else:
+                                main_path.write_text(orig_main, encoding="utf-8")
                         else:
                             main_path.write_text(orig_main, encoding="utf-8")
-                    else:
-                        main_path.write_text(orig_main, encoding="utf-8")
+        except Exception as exc:
+            _save_stage_diagnostics("visual_qa", str(exc))
+            raise
 
     if not final_path.exists():
         shutil.copy2(draft_path, final_path)

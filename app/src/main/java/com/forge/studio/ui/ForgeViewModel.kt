@@ -13,6 +13,7 @@ import com.forge.studio.data.local.SkillVaultRepository
 import com.forge.studio.data.remote.github.GitHubActionsClient
 import com.forge.studio.data.remote.github.GitHubWorkflowRun
 import com.forge.studio.data.remote.github.RepoVerificationResult
+import com.forge.studio.data.remote.llm.GeminiLlmClient
 import com.forge.studio.data.remote.llm.LlmClientFactory
 import com.forge.studio.data.templates.BuiltInSkills
 import com.forge.studio.data.templates.CloudEngineTemplates
@@ -34,6 +35,7 @@ import com.forge.studio.domain.model.ExecutionMode
 import com.forge.studio.domain.model.FfmpegPipelineSpec
 import com.forge.studio.domain.model.ForgeProject
 import com.forge.studio.domain.model.GitHubConfig
+import com.forge.studio.domain.model.LlmProvider
 import com.forge.studio.domain.model.MessageRole
 import com.forge.studio.domain.model.RenderCodec
 import com.forge.studio.domain.model.RenderMode
@@ -134,7 +136,7 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
 
         viewModelScope.launch {
             val engineCfg = settingsStore.loadEngineSettings()
-            val aiCfg = settingsStore.loadAiConfig()
+            val aiCfg = resolveAgentAiConfig(settingsStore.loadAiConfig(), engineCfg)
             _uiState.update {
                 it.copy(
                     engineSettings = engineCfg,
@@ -462,14 +464,14 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
     fun submitAgentPrompt(prompt: String) {
         val trimmed = prompt.trim()
         if (trimmed.isBlank()) return
-        if (activeAgentJob?.isActive == true) {
-            showMessage("Agent run is already active.")
+        val state = _uiState.value
+        if (activeAgentJob?.isActive == true || state.isDispatchingRender) {
+            showMessage("A Director or Cloud Engine run is already active.")
             return
         }
 
-        val state = _uiState.value
         val armedSkillsSummary = state.skills.filter { it.enabled }.joinToString(", ") { it.slug }
-        val enrichedPrompt = "$trimmed\n\n[Armed Skills: $armedSkillsSummary | BrandKit: ${state.activeBrandKit.name} (${state.activeBrandKit.primaryHex}/${state.activeBrandKit.accentHex}) | Mode: ${state.activeProject.directorMode.label} | Voice: ${state.activeProject.voiceId}]"
+        val directorContextNote = "[Armed Skills: $armedSkillsSummary | BrandKit: ${state.activeBrandKit.name} (${state.activeBrandKit.primaryHex}/${state.activeBrandKit.accentHex}) | Mode: ${state.activeProject.directorMode.label} | Voice: ${state.activeProject.voiceId}]"
 
         activeAgentJob = viewModelScope.launch {
             _uiState.update {
@@ -479,17 +481,38 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
 
-            val aiConfigWithEngineGemini = if (state.aiConfig.geminiApiKey.isBlank() && state.engineSettings.geminiApiKey.isNotBlank()) {
-                state.aiConfig.copy(geminiApiKey = state.engineSettings.geminiApiKey)
-            } else {
-                state.aiConfig
-            }
+            val aiConfigResolved = resolveAgentAiConfig(state.aiConfig, state.engineSettings)
+            val gh = state.engineSettings.toGitHubConfig()
 
             val finalProject = orchestrator.runAutonomousPipeline(
                 initialProject = state.activeProject,
-                userPrompt = enrichedPrompt,
-                aiConfig = aiConfigWithEngineGemini,
-                gitHubConfig = state.engineSettings.toGitHubConfig(),
+                userPrompt = trimmed,
+                aiConfig = aiConfigResolved,
+                gitHubConfig = gh,
+                directorContextNote = directorContextNote,
+                cloudBundleSyncProvider = { liveProj, jobId ->
+                    runCatching {
+                        CloudEngineTemplates.buildFullCloudSyncBundle(
+                            context = getApplication(),
+                            workspaceDir = gh.workspaceDir,
+                            enabledSkills = _uiState.value.skills,
+                            brandKit = _uiState.value.activeBrandKit,
+                            jobId = jobId,
+                            directorMode = liveProj.directorMode,
+                            topic = liveProj.lastPrompt.ifBlank { trimmed },
+                            title = liveProj.name,
+                            aspectRatioLabel = liveProj.aspectRatio.label,
+                            width = liveProj.aspectRatio.width,
+                            height = liveProj.aspectRatio.height,
+                            fps = liveProj.fps,
+                            durationSec = liveProj.durationSec,
+                            voiceId = liveProj.voiceId,
+                            ffmpegPipeline = liveProj.ffmpegPipeline,
+                            workspaceFiles = liveProj.files,
+                            preserveCustomTsx = true
+                        )
+                    }.getOrNull()
+                },
                 callbacks = AgentRunCallbacks(
                     onProjectUpdated = { proj -> saveAndUpdateProject(proj) },
                     onPhaseChanged = { phase, status ->
@@ -498,12 +521,18 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
                 )
             )
             saveAndUpdateProject(finalProject)
+            if (gh.isConfigured()) {
+                refreshRemoteRuns()
+            }
         }
     }
 
-    fun launchFullCloudPipeline(topicInput: String) {
+    fun launchFullCloudPipeline(topicInput: String, preserveWorkspace: Boolean = false) {
         val state = _uiState.value
-        if (state.isDispatchingRender) return
+        if (state.isDispatchingRender || activeAgentJob?.isActive == true) {
+            showMessage("Wait for the current run to finish before launching Cloud Engine.")
+            return
+        }
         val gh = state.engineSettings.toGitHubConfig()
         if (!gh.isConfigured()) {
             showMessage("Configure GitHub Token & Username in Engine tab first.")
@@ -512,7 +541,22 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         val proj = state.activeProject
-        val topic = topicInput.trim().ifBlank { proj.storyboard?.title ?: proj.name }
+        val explicitInput = topicInput.trim()
+        val topic = explicitInput
+            .ifBlank { proj.lastPrompt.trim() }
+            .ifBlank { proj.messages.lastOrNull { it.role == MessageRole.USER }?.content?.trim().orEmpty() }
+            .ifBlank { proj.storyboard?.title ?: proj.name }
+
+        val updatedMessages = if (explicitInput.isNotBlank() &&
+            proj.messages.lastOrNull { it.role == MessageRole.USER }?.content?.trim() != explicitInput
+        ) {
+            proj.messages + AgentMessage(role = MessageRole.USER, content = explicitInput)
+        } else {
+            proj.messages
+        }
+        val updatedProj = proj.copy(lastPrompt = topic, messages = updatedMessages)
+        saveAndUpdateProject(updatedProj)
+
         val jobId = "fg_${System.currentTimeMillis().toString().takeLast(7)}_${UUID.randomUUID().toString().take(4)}"
 
         viewModelScope.launch {
@@ -531,13 +575,18 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
                     enabledSkills = state.skills,
                     brandKit = state.activeBrandKit,
                     jobId = jobId,
-                    directorMode = proj.directorMode,
+                    directorMode = updatedProj.directorMode,
                     topic = topic,
-                    width = proj.aspectRatio.width,
-                    height = proj.aspectRatio.height,
-                    fps = proj.fps,
-                    durationSec = proj.durationSec,
-                    voiceId = proj.voiceId
+                    title = updatedProj.name,
+                    aspectRatioLabel = updatedProj.aspectRatio.label,
+                    width = updatedProj.aspectRatio.width,
+                    height = updatedProj.aspectRatio.height,
+                    fps = updatedProj.fps,
+                    durationSec = updatedProj.durationSec,
+                    voiceId = updatedProj.voiceId,
+                    ffmpegPipeline = updatedProj.ffmpegPipeline,
+                    workspaceFiles = updatedProj.files,
+                    preserveCustomTsx = preserveWorkspace
                 )
             }
 
@@ -553,7 +602,7 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
 
             val (textFiles, base64Files) = bundleResult.getOrThrow()
             val result = orchestrator.dispatchDirectorCloudBundle(
-                project = proj,
+                project = updatedProj,
                 gitHubConfig = gh,
                 textFiles = textFiles,
                 base64Files = base64Files,
@@ -574,6 +623,28 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             refreshRemoteRuns()
+        }
+    }
+
+    private fun resolveAgentAiConfig(aiConfig: AiConfig, engineSettings: CloudEngineSettings): AiConfig {
+        val engineGeminiKey = engineSettings.geminiApiKey.trim()
+        if (!aiConfig.hasExplicitProviderChoice &&
+            aiConfig.provider == LlmProvider.DEMO &&
+            aiConfig.geminiApiKey.isBlank() &&
+            engineGeminiKey.isNotBlank()
+        ) {
+            return aiConfig.copy(
+                provider = LlmProvider.GEMINI,
+                model = LlmProvider.GEMINI.defaultModel,
+                geminiApiKey = engineGeminiKey
+            )
+        }
+        return when (aiConfig.provider) {
+            LlmProvider.GEMINI -> aiConfig.copy(
+                model = GeminiLlmClient.normalizeModelId(aiConfig.model),
+                geminiApiKey = aiConfig.geminiApiKey.ifBlank { engineGeminiKey }
+            )
+            else -> aiConfig
         }
     }
 
@@ -656,6 +727,7 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(engineSettings = settings) }
         viewModelScope.launch {
             settingsStore.saveEngineSettings(settings)
+            maybeSyncEngineGeminiToAiConfig(settings)
             if (showSavedSnackbar) {
                 _uiState.update {
                     it.copy(snackbarMessage = "Saved Engine Settings to DataStore")
@@ -665,12 +737,20 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun saveAiConfig(config: AiConfig) {
+        val normalized = if (config.provider == LlmProvider.GEMINI) {
+            config.copy(
+                model = GeminiLlmClient.normalizeModelId(config.model),
+                hasExplicitProviderChoice = true
+            )
+        } else {
+            config.copy(hasExplicitProviderChoice = true)
+        }
         viewModelScope.launch {
-            settingsStore.saveAiConfig(config)
+            settingsStore.saveAiConfig(normalized)
             _uiState.update {
                 it.copy(
-                    aiConfig = config,
-                    snackbarMessage = "Saved ${config.provider.displayName}"
+                    aiConfig = normalized,
+                    snackbarMessage = "Saved ${normalized.provider.displayName}"
                 )
             }
         }
@@ -681,13 +761,17 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(engineSettings = settings) }
         val gh = settings.toGitHubConfig()
         if (!gh.isConfigured()) {
-            viewModelScope.launch { settingsStore.saveEngineSettings(settings) }
+            viewModelScope.launch {
+                settingsStore.saveEngineSettings(settings)
+                maybeSyncEngineGeminiToAiConfig(settings)
+            }
             showMessage("Enter GitHub Token, Username, and Repository first.")
             return
         }
         viewModelScope.launch {
             _uiState.update { it.copy(isVerifyingRepo = true) }
             settingsStore.saveEngineSettings(settings)
+            maybeSyncEngineGeminiToAiConfig(settings)
             verifyGitHubConfig(gh)
         }
     }
@@ -754,14 +838,36 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(engineSettings = settings) }
         val gh = settings.toGitHubConfig()
         if (!gh.isConfigured()) {
-            viewModelScope.launch { settingsStore.saveEngineSettings(settings) }
+            viewModelScope.launch {
+                settingsStore.saveEngineSettings(settings)
+                maybeSyncEngineGeminiToAiConfig(settings)
+            }
             showMessage("Enter GitHub Token, Username, and Repository first.")
             return
         }
         viewModelScope.launch {
             _uiState.update { it.copy(isBootstrappingRepo = true) }
             settingsStore.saveEngineSettings(settings)
+            maybeSyncEngineGeminiToAiConfig(settings)
             bootstrapAndSyncConfig(gh)
+        }
+    }
+
+    private suspend fun maybeSyncEngineGeminiToAiConfig(settings: CloudEngineSettings) {
+        val currentAi = _uiState.value.aiConfig
+        val key = settings.geminiApiKey.trim()
+        if (!currentAi.hasExplicitProviderChoice &&
+            currentAi.provider == LlmProvider.DEMO &&
+            currentAi.geminiApiKey.isBlank() &&
+            key.isNotBlank()
+        ) {
+            val upgraded = currentAi.copy(
+                provider = LlmProvider.GEMINI,
+                model = LlmProvider.GEMINI.defaultModel,
+                geminiApiKey = key
+            )
+            settingsStore.saveAiConfig(upgraded)
+            _uiState.update { it.copy(aiConfig = upgraded) }
         }
     }
 
@@ -788,12 +894,15 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
                 brandKit = state.activeBrandKit,
                 jobId = "sync",
                 directorMode = state.activeProject.directorMode,
-                topic = state.activeProject.name,
+                topic = state.activeProject.lastPrompt.ifBlank { state.activeProject.name },
+                title = state.activeProject.name,
+                aspectRatioLabel = state.activeProject.aspectRatio.label,
                 width = state.activeProject.aspectRatio.width,
                 height = state.activeProject.aspectRatio.height,
                 fps = state.activeProject.fps,
                 durationSec = state.activeProject.durationSec,
-                voiceId = state.activeProject.voiceId
+                voiceId = state.activeProject.voiceId,
+                ffmpegPipeline = state.activeProject.ffmpegPipeline
             )
         }
         if (bundleRes.isFailure) {

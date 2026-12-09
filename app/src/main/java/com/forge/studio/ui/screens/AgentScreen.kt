@@ -410,8 +410,14 @@ fun AgentScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         ElasticClayButton(
-                            onClick = { viewModel.launchFullCloudPipeline(promptText) },
-                            enabled = !uiState.isDispatchingRender,
+                            onClick = {
+                                val toLaunch = promptText
+                                if (promptText.isNotBlank()) {
+                                    promptText = ""
+                                }
+                                viewModel.launchFullCloudPipeline(toLaunch)
+                            },
+                            enabled = !uiState.isDispatchingRender && !isRunning,
                             containerColor = ForgeColors.MoltenOrange,
                             modifier = Modifier.weight(1f)
                         ) {
@@ -554,13 +560,17 @@ fun AgentScreen(
                     onValueChange = { promptText = it },
                     placeholder = {
                         Text(
-                            text = if (project.directorMode == DirectorMode.AUTONOMOUS) {
+                            text = if (project.lastPrompt.isNotBlank()) {
+                                "Follow-up edit or new topic (${project.lastPrompt})"
+                            } else if (project.directorMode == DirectorMode.AUTONOMOUS) {
                                 "Topic, hook idea, or style brief..."
                             } else {
                                 "Describe cuts, punch-ins, captions & pacing..."
                             },
                             color = ForgeColors.TextMuted,
-                            fontSize = 13.sp
+                            fontSize = 13.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     },
                     maxLines = 4,
@@ -580,12 +590,13 @@ fun AgentScreen(
                     onClick = {
                         if (isRunning) {
                             viewModel.cancelAgentRun()
-                        } else if (promptText.isNotBlank()) {
+                        } else if (!uiState.isDispatchingRender && promptText.isNotBlank()) {
                             val toRun = promptText
                             promptText = ""
                             viewModel.submitAgentPrompt(toRun)
                         }
                     },
+                    enabled = isRunning || (!uiState.isDispatchingRender && promptText.isNotBlank()),
                     containerColor = if (isRunning) ForgeColors.RoseError else ForgeColors.ElectricCyan,
                     contentPadding = PaddingValues(0.dp),
                     modifier = Modifier.size(52.dp)

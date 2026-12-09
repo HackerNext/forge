@@ -47,6 +47,16 @@ on:
         required: false
         default: "1920"
         type: string
+      prompt:
+        description: "User prompt / creative brief"
+        required: false
+        default: ""
+        type: string
+      duration_sec:
+        description: "Target duration in seconds"
+        required: false
+        default: "20"
+        type: string
 
 jobs:
   render:
@@ -61,6 +71,9 @@ jobs:
       FORGE_FPS: ${{ inputs.fps }}
       FORGE_WIDTH: ${{ inputs.width }}
       FORGE_HEIGHT: ${{ inputs.height }}
+      INPUT_PROMPT: ${{ inputs.prompt }}
+      INPUT_DURATION_SEC: ${{ inputs.duration_sec }}
+      FORGE_DURATION_SEC: ${{ inputs.duration_sec }}
 
     steps:
       - name: Checkout repository

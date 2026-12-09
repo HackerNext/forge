@@ -7,7 +7,7 @@ import java.util.UUID
 enum class LlmProvider(val displayName: String, val defaultModel: String) {
     DEMO("Autonomous Demo Engine (No Key)", "forge-autonomous-sim-v1"),
     ANTHROPIC("Anthropic Claude", "claude-sonnet-4-5-20250929"),
-    GEMINI("Google Gemini", "gemini-2.5-pro"),
+    GEMINI("Google Gemini", "gemini-3.8-flash"),
     OPENAI("OpenAI / Compatible", "gpt-4o")
 }
 
@@ -166,7 +166,8 @@ data class AiConfig(
     val anthropicApiKey: String = "",
     val geminiApiKey: String = "",
     val openAiApiKey: String = "",
-    val openAiBaseUrl: String = "https://api.openai.com/v1"
+    val openAiBaseUrl: String = "https://api.openai.com/v1",
+    val hasExplicitProviderChoice: Boolean = false
 ) {
     fun activeApiKey(): String = when (provider) {
         LlmProvider.DEMO -> "demo"
@@ -436,6 +437,7 @@ data class ForgeProject(
     val messages: List<AgentMessage> = emptyList(),
     val renderJobs: List<CloudRenderJob> = emptyList(),
     val activeVideoPath: String? = null,
+    val lastPrompt: String = "",
     val updatedAtMs: Long = System.currentTimeMillis()
 ) {
     fun findFile(path: String): WorkspaceFile? =

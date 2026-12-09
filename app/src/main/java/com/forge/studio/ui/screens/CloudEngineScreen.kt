@@ -52,6 +52,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.forge.studio.data.remote.github.GitHubActionsClient
+import com.forge.studio.data.remote.llm.GeminiLlmClient
 import com.forge.studio.domain.model.CloudRunStatus
 import com.forge.studio.domain.model.LlmProvider
 import com.forge.studio.ui.ForgeUiState
@@ -282,6 +283,25 @@ fun CloudEngineScreen(
                 }
 
                 if (aiDraft.provider != LlmProvider.DEMO) {
+                    if (aiDraft.provider == LlmProvider.GEMINI) {
+                        Spacer(Modifier.height(10.dp))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            GeminiLlmClient.FALLBACK_MODELS.take(4).forEach { presetModel ->
+                                val normalized = GeminiLlmClient.normalizeModelId(aiDraft.model)
+                                ElasticClayChip(
+                                    label = presetModel,
+                                    selected = normalized == presetModel,
+                                    accentColor = ForgeColors.ElectricCyan,
+                                    onClick = { aiDraft = aiDraft.copy(model = presetModel) }
+                                )
+                            }
+                        }
+                    }
                     Spacer(Modifier.height(10.dp))
                     OutlinedTextField(
                         value = aiDraft.model,
@@ -309,7 +329,18 @@ fun CloudEngineScreen(
                                 LlmProvider.DEMO -> aiDraft
                             }
                         },
-                        label = { Text("${aiDraft.provider.displayName} API Key") },
+                        label = {
+                            Text(
+                                if (aiDraft.provider == LlmProvider.GEMINI &&
+                                    aiDraft.geminiApiKey.isBlank() &&
+                                    engineDraft.geminiApiKey.isNotBlank()
+                                ) {
+                                    "Gemini API Key (Optional — using Cloud Engine key)"
+                                } else {
+                                    "${aiDraft.provider.displayName} API Key"
+                                }
+                            )
+                        },
                         visualTransformation = PasswordVisualTransformation(),
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
