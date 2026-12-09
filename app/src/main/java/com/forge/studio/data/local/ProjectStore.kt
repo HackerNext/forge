@@ -1,0 +1,107 @@
+package com.forge.studio.data.local
+
+import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
+import com.forge.studio.data.templates.CloudEngineTemplates
+import com.forge.studio.domain.model.AttachmentKind
+import com.forge.studio.domain.model.ForgeProject
+import com.forge.studio.domain.model.MediaAttachment
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.io.File
+import java.util.UUID
+
+interface RenderStorage {
+    fun getRenderDirectory(jobId: String): File
+}
+
+class ProjectStore(private val context: Context) : RenderStorage {
+
+    private val json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+        prettyPrint = true
+    }
+
+    private val projectsDir: File = File(context.filesDir, "projects").apply { mkdirs() }
+    private val assetsDir: File = File(context.filesDir, "assets").apply { mkdirs() }
+    private val rendersDir: File = File(context.filesDir, "renders").apply { mkdirs() }
+
+    fun loadAllProjects(): List<ForgeProject> {
+        val loaded = projectsDir.listFiles { f -> f.extension == "json" }
+            ?.sortedByDescending { it.lastModified() }
+            ?.mapNotNull { file ->
+                runCatching { json.decodeFromString<ForgeProject>(file.readText()) }.getOrNull()
+            }
+            .orEmpty()
+
+        return if (loaded.isEmpty()) {
+            val defaultProject = CloudEngineTemplates.createStarterProject("Forge Launch Reel")
+            saveProject(defaultProject)
+            listOf(defaultProject)
+        } else {
+            loaded
+        }
+    }
+
+    fun saveProject(project: ForgeProject) {
+        val updated = project.copy(updatedAtMs = System.currentTimeMillis())
+        val outFile = File(projectsDir, "${updated.id}.json")
+        outFile.writeText(json.encodeToString(updated))
+    }
+
+    fun deleteProject(projectId: String) {
+        File(projectsDir, "$projectId.json").delete()
+        File(assetsDir, projectId).deleteRecursively()
+    }
+
+    override fun getRenderDirectory(jobId: String): File {
+        return File(rendersDir, jobId).apply { mkdirs() }
+    }
+
+    fun importAttachment(projectId: String, uri: Uri): MediaAttachment? {
+        val resolver = context.contentResolver
+        val mimeType = resolver.getType(uri) ?: "application/octet-stream"
+        val displayName = queryDisplayName(uri)
+            ?: "clip_${UUID.randomUUID().toString().take(6)}.mp4"
+        val sanitized = displayName.replace(Regex("[^A-Za-z0-9._-]"), "_")
+
+        val projectAssetDir = File(assetsDir, projectId).apply { mkdirs() }
+        val destFile = File(projectAssetDir, sanitized)
+
+        resolver.openInputStream(uri)?.use { input ->
+            destFile.outputStream().use { output ->
+                input.copyTo(output)
+            }
+        } ?: return null
+
+        val kind = when {
+            mimeType.startsWith("video/") || sanitized.endsWith(".mp4") || sanitized.endsWith(".mov") ->
+                AttachmentKind.VIDEO
+            mimeType.startsWith("audio/") || sanitized.endsWith(".mp3") || sanitized.endsWith(".wav") ->
+                AttachmentKind.AUDIO
+            else -> AttachmentKind.IMAGE
+        }
+
+        return MediaAttachment(
+            displayName = sanitized,
+            repoRelativePath = "public/staging/$sanitized",
+            localFilePath = destFile.absolutePath,
+            mimeType = mimeType,
+            kind = kind,
+            sizeBytes = destFile.length()
+        )
+    }
+
+    private fun queryDisplayName(uri: Uri): String? {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) return cursor.getString(idx)
+                }
+            }
+        return uri.lastPathSegment
+    }
+}

@@ -1,0 +1,10 @@
+{
+  "id": "default-brand",
+  "name": "Forge Obsidian",
+  "primaryHex": "#FF6B4A",
+  "accentHex": "#38BDF8",
+  "backgroundHex": "#090B12",
+  "fontFamily": "Inter",
+  "watermarkLabel": "FORGE STUDIO",
+  "safeZonePreset": "REELS_9_16"
+}

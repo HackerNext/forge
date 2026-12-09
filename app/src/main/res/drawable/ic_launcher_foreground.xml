@@ -1,0 +1,16 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Stylized Forge Anvil / Play-Bolt Emblem -->
+    <path
+        android:fillColor="#FF6B35"
+        android:pathData="M34,30 L78,54 L34,78 Z" />
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M28,30 L34,30 L34,78 L28,78 Z" />
+    <path
+        android:fillColor="#F8FAFC"
+        android:pathData="M45,45 L62,54 L45,63 Z" />
+</vector>

@@ -1,0 +1,22 @@
+{
+  "name": "forge-render-engine",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Cloud Remotion v4 + FFmpeg autonomous video engine managed by Forge Android",
+  "scripts": {
+    "build": "remotion bundle src/index.ts",
+    "typecheck": "tsc --noEmit",
+    "render": "remotion render src/index.ts Main out/forge_final.mp4"
+  },
+  "dependencies": {
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "remotion": "4.0.234",
+    "@remotion/cli": "4.0.234"
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
+    "typescript": "^5.6.3"
+  }
+}

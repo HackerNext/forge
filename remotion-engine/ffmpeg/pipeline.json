@@ -1,0 +1,16 @@
+{
+  "inputAssetPath": "",
+  "trimStartSec": 0.0,
+  "trimEndSec": null,
+  "speedFactor": 1.0,
+  "normalizeAudio": true,
+  "fadeInSec": 0.35,
+  "fadeOutSec": 0.45,
+  "colorGrade": {
+    "brightness": 0.0,
+    "contrast": 1.04,
+    "saturation": 1.08,
+    "vignette": false
+  },
+  "subtitles": []
+}

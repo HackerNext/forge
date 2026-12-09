@@ -1,0 +1,30 @@
+# Gradle / Android Studio
+*.iml
+.gradle/
+/local.properties
+/.idea/
+.DS_Store
+/build/
+/app/build/
+/captures/
+.navigation/
+*.apk
+*.ap_
+*.aab
+*.dex
+*.class
+*.log
+
+# Keystores & secrets
+*.jks
+*.keystore
+secrets.properties
+
+# Remotion / Node local workspace artifacts
+remotion-engine/node_modules/
+remotion-engine/out/
+remotion-engine/.remotion/
+remotion-engine/dist/
+*.mp4
+*.webm
+*.mov

@@ -1,0 +1,10 @@
+{
+  "job_id": "starter",
+  "mode": "autonomous",
+  "topic": "Autonomous AI Video Creation on Android",
+  "width": 1080,
+  "height": 1920,
+  "fps": 30,
+  "duration_sec": 20,
+  "voice": "en-US-AndrewNeural"
+}
