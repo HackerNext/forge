@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -176,6 +177,7 @@ fun CodeIdeScreen(
             }
 
             if (selectedFile != null) {
+                val lastDiff = selectedFile.lastDiff
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -187,7 +189,7 @@ fun CodeIdeScreen(
                         label = "${selectedFile.language.uppercase()} · ${selectedFile.content.lines().size} LINES",
                         color = ForgeColors.TextSecondary
                     )
-                    if (!selectedFile.lastDiff.isNullOrBlank()) {
+                    if (!lastDiff.isNullOrBlank()) {
                         TextButton(onClick = { showDiffMode = !showDiffMode }) {
                             Text(
                                 text = if (showDiffMode) "Edit File" else "Last Diff",
@@ -199,14 +201,14 @@ fun CodeIdeScreen(
                     }
                 }
 
-                if (showDiffMode && !selectedFile.lastDiff.isNullOrBlank()) {
+                if (showDiffMode && !lastDiff.isNullOrBlank()) {
                     LazyColumn(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxWidth()
                             .padding(horizontal = 16.dp, vertical = 6.dp)
                     ) {
-                        item { UnifiedDiffBlock(diffText = selectedFile.lastDiff) }
+                        item { UnifiedDiffBlock(diffText = lastDiff.orEmpty()) }
                     }
                 } else {
                     val horizontalScroll = rememberScrollState()
