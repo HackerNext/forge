@@ -6,7 +6,7 @@
   "scripts": {
     "build": "remotion bundle src/index.ts",
     "typecheck": "tsc --noEmit",
-    "render": "remotion render src/index.ts Main out/forge_final.mp4"
+    "render": "remotion render src/index.ts Main out/final_reel.mp4"
   },
   "dependencies": {
     "react": "^18.3.1",

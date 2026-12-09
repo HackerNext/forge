@@ -102,10 +102,10 @@ description: End-to-end autonomous storyboarding, neural TTS with word boundarie
 
 # Autonomous Director & Asset Pipeline
 
-1. **Hook-First Scripting**: Open with a pattern-interrupt hook in the first 2.5 seconds; keep sentences concise and spoken-word natural (~145 WPM).
-2. **Word-Level Timing**: Always generate `public/word_timestamps.json` (`[{word, startMs, endMs}]`) via `edge-tts` WordBoundary or ElevenLabs `with-timestamps`.
-3. **B-Roll Grounding**: Provide concrete 2–3 word Pexels search queries per scene plus optional `ai_video_prompt` for fal.ai/Veo fallback.
-4. **SFX & Pacing**: Place `whoosh` or `pop` cues at major scene cuts without masking speech clarity.
+1. **Hook-First Scripting**: Open with a pattern-interrupt hook in the first 2.5 seconds; write pure spoken prose (`clean_narration`) ~145 WPM without markdown, stage directions, or echoed prompt instructions.
+2. **Word-Level Timing**: Always generate `public/captions.json` (`[{word, startSec, endSec}]`) via `edge-tts` WordBoundary or ElevenLabs `with-timestamps`.
+3. **B-Roll Grounding**: Provide concrete 2–3 word Pexels queries plus `broll_style` so `public/broll_0.mp4`, `broll_1.mp4`, etc. always exist (with procedural FFmpeg motion backdrops when `PEXELS_API_KEY` is empty).
+4. **SFX & Pacing**: Place `bass_drop`, `whoosh`, `pop`, or `riser` cues at major scene cuts via `sfx_*.wav` without masking speech clarity.
 """.trimIndent() + "\n"
                     ),
                     SkillFileEntry(
@@ -114,9 +114,10 @@ description: End-to-end autonomous storyboarding, neural TTS with word boundarie
 # Asset Sourcing & Word Timing Contract
 
 - Voiceover output: `remotion-engine/public/voiceover.mp3`
-- Word timestamps: `remotion-engine/public/word_timestamps.json`
-- B-roll directory: `remotion-engine/public/broll/scene_<n>.mp4`
-- Ambient underscore: `remotion-engine/public/bgm.mp3`
+- Word captions: `remotion-engine/public/captions.json` (`[{word, startSec, endSec}]`)
+- B-roll clips: `remotion-engine/public/broll_<n>.mp4`
+- Ducked synth BGM: `remotion-engine/public/bgm.mp3`
+- Sound effects: `remotion-engine/public/sfx_whoosh.wav`, `sfx_bass_drop.wav`, `sfx_pop.wav`, `sfx_riser.wav`
 """.trimIndent() + "\n"
                     )
                 )
@@ -163,7 +164,7 @@ ffmpeg -y -i "${d}IN_CLIP" \
                 id = "builtin-visual-qa-loop",
                 slug = "visual-qa-loop",
                 name = "Visual QA Verification Loop",
-                description = "Mandatory post-render FFmpeg frame extraction at 10%, 50%, and 90% timestamps + Gemini Vision inspection to auto-fix clipped text or contrast issues.",
+                description = "Mandatory post-render FFmpeg frame extraction at 15%, 50%, and 85% timestamps + Gemini Vision inspection to auto-fix overlapping/clipped text or blank frames.",
                 enabled = true,
                 isBuiltIn = true,
                 sourceLabel = "Built-in Production Skill",
@@ -173,18 +174,18 @@ ffmpeg -y -i "${d}IN_CLIP" \
                         content = """
 ---
 name: visual-qa-loop
-description: Post-render FFmpeg keyframe sampling at 10%, 50%, and 90% + Gemini Vision layout/contrast self-healing.
+description: Post-render FFmpeg keyframe sampling at 15%, 50%, and 85% + Gemini Vision layout/contrast self-healing.
 ---
 
 # Mandatory Visual QA Gate
 
-1. Never ship `forge_draft.mp4` blindly.
-2. Sample 3 verification PNG frames at **10%**, **50%**, and **90%** of video duration into `out/qa_frames/`.
+1. Never ship `draft.mp4` blindly.
+2. Sample 3 verification PNG frames at **15%**, **50%**, and **85%** of video duration into `out/qa_frames/`.
 3. Inspect all 3 frames via Gemini Vision checking:
-   - Text overflow / edge clipping
-   - Platform UI safe-zone collisions (top header / bottom caption bar)
-   - Contrast legibility over B-roll
-4. If any defect is detected, patch `src/MainVideo.tsx` layout offsets, re-render `out/forge_final.mp4`, and re-verify.
+   - Overlapping, clipped, overflowing, or scrambled text
+   - Blank or missing visual frames
+   - Platform UI safe-zone collisions (`1080x1920` top/bottom margins) & contrast legibility
+4. If any defect is detected, feed the critique to Gemini to patch `src/MainVideo.tsx`, run `tsc --noEmit`, re-render `out/final_reel.mp4`, and re-verify.
 """.trimIndent() + "\n"
                     ),
                     SkillFileEntry(
@@ -196,7 +197,7 @@ VIDEO="${d}1"
 OUT_DIR="${d}2"
 mkdir -p "${d}OUT_DIR"
 DUR=$(ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "${d}VIDEO")
-for PCT in 0.10 0.50 0.90; do
+for PCT in 0.15 0.50 0.85; do
   TS=$(awk "BEGIN {printf \"%.2f\", ${d}DUR * ${d}PCT}")
   NAME="qa_${d}{PCT#0.}.png"
   ffmpeg -y -ss "${d}TS" -i "${d}VIDEO" -frames:v 1 -q:v 2 "${d}OUT_DIR/${d}NAME"

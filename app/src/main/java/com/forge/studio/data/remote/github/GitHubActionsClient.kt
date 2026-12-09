@@ -625,9 +625,11 @@ class GitHubActionsClient {
                     outTarget.outputStream().use { out -> zis.copyTo(out) }
 
                     when {
-                        fileName == "forge_final.mp4" -> finalVideoPath = outTarget.absolutePath
-                        fileName == "forge_draft.mp4" || fileName.startsWith("output.") ->
-                            fallbackVideoPath = outTarget.absolutePath
+                        fileName == "final_reel.mp4" -> finalVideoPath = outTarget.absolutePath
+                        fileName == "forge_final.mp4" && finalVideoPath == null ->
+                            finalVideoPath = outTarget.absolutePath
+                        fileName == "draft.mp4" || fileName == "forge_draft.mp4" || fileName.startsWith("output.") ->
+                            if (fallbackVideoPath == null) fallbackVideoPath = outTarget.absolutePath
                         isFrame -> framePaths += outTarget.absolutePath
                         fileName == "qa_report.json" -> qaReportJson = outTarget.readText()
                         fileName == "storyboard.json" -> storyboardJson = outTarget.readText()

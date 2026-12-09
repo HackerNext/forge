@@ -1,0 +1,104 @@
+{
+  "title": "Autonomous AI Video Studio",
+  "bgm_mood": "dark ambient synth pulse",
+  "clean_narration": "Most creators spend hours wrestling manual timelines. Code-driven motion pipelines turn ideas into animated graphics, neural voiceover, and auto-ducked soundscapes in seconds. Every beat hits on cue, captions lock cleanly in the safe zone, and visual QA verifies every frame before export.",
+  "has_voiceover": false,
+  "has_bgm": false,
+  "scenes": [
+    {
+      "id": "scene_1",
+      "start_sec": 0.0,
+      "duration_sec": 4.0,
+      "headline": "STOP MANUAL TIMELINES",
+      "subtext": "Autonomous AI video craft built in code",
+      "visual_type": "kinetic_hook",
+      "visual_spec": {
+        "metric": "10X",
+        "metric_label": "FASTER PRODUCTION"
+      },
+      "broll_query": "futuristic neon studio",
+      "broll_style": "nebula",
+      "camera_motion": "punch-in",
+      "sfx_cue": "bass_drop",
+      "staged_clip": "",
+      "broll_file": ""
+    },
+    {
+      "id": "scene_2",
+      "start_sec": 4.0,
+      "duration_sec": 4.0,
+      "headline": "TWO-STAGE AI DIRECTOR",
+      "subtext": "Storyboarding and custom Remotion TSX generation",
+      "visual_type": "svg_diagram",
+      "visual_spec": {
+        "diagram_label": "AUTONOMOUS PIPELINE",
+        "nodes": ["PLAN", "VOICE", "MOTION", "QA"]
+      },
+      "broll_query": "abstract digital circuit",
+      "broll_style": "grid",
+      "camera_motion": "ken-burns-in",
+      "sfx_cue": "whoosh",
+      "staged_clip": "",
+      "broll_file": ""
+    },
+    {
+      "id": "scene_3",
+      "start_sec": 8.0,
+      "duration_sec": 4.0,
+      "headline": "OLD WAY VS FORGE",
+      "subtext": "Fragile manual edits vs declarative React motion",
+      "visual_type": "split_comparison",
+      "visual_spec": {
+        "left_title": "MANUAL EDIT",
+        "left_points": ["Slow keyframing", "Static templates"],
+        "right_title": "FORGE ENGINE",
+        "right_points": ["Spring physics", "Ducked synth mix"]
+      },
+      "broll_query": "dark abstract light waves",
+      "broll_style": "wave",
+      "camera_motion": "ken-burns-out",
+      "sfx_cue": "pop",
+      "staged_clip": "",
+      "broll_file": ""
+    },
+    {
+      "id": "scene_4",
+      "start_sec": 12.0,
+      "duration_sec": 4.0,
+      "headline": "SYNCED VOICE & B-ROLL",
+      "subtext": "Word-level captions with sidechain audio ducking",
+      "visual_type": "broll_hud",
+      "visual_spec": {
+        "metric": "-16 LUFS",
+        "metric_label": "BROADCAST MASTER"
+      },
+      "broll_query": "dark cinematic studio lights",
+      "broll_style": "starfield",
+      "camera_motion": "parallax-up",
+      "sfx_cue": "riser",
+      "staged_clip": "",
+      "broll_file": ""
+    },
+    {
+      "id": "scene_5",
+      "start_sec": 16.0,
+      "duration_sec": 4.0,
+      "headline": "VERIFIED EVERY FRAME",
+      "subtext": "FORGE STUDIO",
+      "visual_type": "takeaway_list",
+      "visual_spec": {
+        "items": [
+          "Natural neural voiceover & captions",
+          "Custom Remotion springs & SVG motion",
+          "3-frame Vision QA before delivery"
+        ]
+      },
+      "broll_query": "minimal dark architecture",
+      "broll_style": "particles",
+      "camera_motion": "ken-burns-in",
+      "sfx_cue": "bass_drop",
+      "staged_clip": "",
+      "broll_file": ""
+    }
+  ]
+}
