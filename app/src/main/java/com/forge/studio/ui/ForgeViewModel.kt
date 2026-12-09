@@ -33,6 +33,7 @@ import com.forge.studio.domain.model.DirectorMode
 import com.forge.studio.domain.model.ExecutionMode
 import com.forge.studio.domain.model.FfmpegPipelineSpec
 import com.forge.studio.domain.model.ForgeProject
+import com.forge.studio.domain.model.GitHubConfig
 import com.forge.studio.domain.model.MessageRole
 import com.forge.studio.domain.model.RenderCodec
 import com.forge.studio.domain.model.RenderMode
@@ -651,14 +652,14 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
     // -----------------------------------------------------------------------
     // Engine Settings, DataStore & GitHub Bootstrap / Sync
     // -----------------------------------------------------------------------
-    fun saveEngineSettings(settings: CloudEngineSettings) {
+    fun saveEngineSettings(settings: CloudEngineSettings, showSavedSnackbar: Boolean = true) {
+        _uiState.update { it.copy(engineSettings = settings) }
         viewModelScope.launch {
             settingsStore.saveEngineSettings(settings)
-            _uiState.update {
-                it.copy(
-                    engineSettings = settings,
-                    snackbarMessage = "Saved Engine Settings to DataStore"
-                )
+            if (showSavedSnackbar) {
+                _uiState.update {
+                    it.copy(snackbarMessage = "Saved Engine Settings to DataStore")
+                }
             }
         }
     }
@@ -675,7 +676,24 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun saveAndVerifyGitHubRepo(settings: CloudEngineSettings) {
+        if (_uiState.value.isVerifyingRepo) return
+        _uiState.update { it.copy(engineSettings = settings) }
+        val gh = settings.toGitHubConfig()
+        if (!gh.isConfigured()) {
+            viewModelScope.launch { settingsStore.saveEngineSettings(settings) }
+            showMessage("Enter GitHub Token, Username, and Repository first.")
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isVerifyingRepo = true) }
+            settingsStore.saveEngineSettings(settings)
+            verifyGitHubConfig(gh)
+        }
+    }
+
     fun verifyGitHubRepo() {
+        if (_uiState.value.isVerifyingRepo) return
         val gh = _uiState.value.engineSettings.toGitHubConfig()
         if (!gh.isConfigured()) {
             showMessage("Enter GitHub Token, Username, and Repository first.")
@@ -683,80 +701,148 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             _uiState.update { it.copy(isVerifyingRepo = true) }
-            val res = gitHubClient.verifyRepository(gh)
-            _uiState.update { state ->
-                if (res.isSuccess) {
-                    val info = res.getOrThrow()
+            verifyGitHubConfig(gh)
+        }
+    }
+
+    private suspend fun verifyGitHubConfig(gh: GitHubConfig, showSnackbar: Boolean = true) {
+        val res = gitHubClient.verifyRepository(gh)
+        _uiState.update { state ->
+            if (res.isSuccess) {
+                val info = res.getOrThrow()
+                if (!info.repoExists) {
                     state.copy(
                         isVerifyingRepo = false,
                         repoVerification = info,
-                        snackbarMessage = "Connected to ${info.repoFullName} (${info.defaultBranch})"
+                        remoteRuns = emptyList(),
+                        snackbarMessage = if (showSnackbar) {
+                            "Token verified! Tap Bootstrap / Sync Engine to create the repo"
+                        } else {
+                            state.snackbarMessage
+                        }
                     )
                 } else {
                     state.copy(
                         isVerifyingRepo = false,
-                        snackbarMessage = "Verify failed: ${res.exceptionOrNull()?.message?.take(120)}"
+                        repoVerification = info,
+                        snackbarMessage = if (showSnackbar) {
+                            "Connected to ${info.repoFullName} (${info.defaultBranch})"
+                        } else {
+                            state.snackbarMessage
+                        }
                     )
                 }
+            } else {
+                state.copy(
+                    isVerifyingRepo = false,
+                    repoVerification = null,
+                    snackbarMessage = if (showSnackbar) {
+                        "Verify failed: ${res.exceptionOrNull()?.message?.take(120)}"
+                    } else {
+                        state.snackbarMessage
+                    }
+                )
             }
+        }
+        if (res.getOrNull()?.repoExists == true) {
             refreshRemoteRuns()
         }
     }
 
+    fun saveAndBootstrapForgeEngine(settings: CloudEngineSettings) {
+        if (_uiState.value.isBootstrappingRepo) return
+        _uiState.update { it.copy(engineSettings = settings) }
+        val gh = settings.toGitHubConfig()
+        if (!gh.isConfigured()) {
+            viewModelScope.launch { settingsStore.saveEngineSettings(settings) }
+            showMessage("Enter GitHub Token, Username, and Repository first.")
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBootstrappingRepo = true) }
+            settingsStore.saveEngineSettings(settings)
+            bootstrapAndSyncConfig(gh)
+        }
+    }
+
     fun bootstrapAndSyncForgeEngine() {
-        val state = _uiState.value
-        val gh = state.engineSettings.toGitHubConfig()
+        if (_uiState.value.isBootstrappingRepo) return
+        val gh = _uiState.value.engineSettings.toGitHubConfig()
         if (!gh.isConfigured()) {
             showMessage("Enter GitHub Token, Username, and Repository first.")
             return
         }
         viewModelScope.launch {
             _uiState.update { it.copy(isBootstrappingRepo = true) }
-            val bundleRes = runCatching {
-                CloudEngineTemplates.buildFullCloudSyncBundle(
-                    context = getApplication(),
-                    workspaceDir = gh.workspaceDir,
-                    enabledSkills = state.skills,
-                    brandKit = state.activeBrandKit,
-                    jobId = "sync",
-                    directorMode = state.activeProject.directorMode,
-                    topic = state.activeProject.name,
-                    width = state.activeProject.aspectRatio.width,
-                    height = state.activeProject.aspectRatio.height,
-                    fps = state.activeProject.fps,
-                    durationSec = state.activeProject.durationSec,
-                    voiceId = state.activeProject.voiceId
-                )
-            }
-            if (bundleRes.isFailure) {
-                _uiState.update {
-                    it.copy(
-                        isBootstrappingRepo = false,
-                        snackbarMessage = "Template error: ${bundleRes.exceptionOrNull()?.message}"
-                    )
-                }
-                return@launch
-            }
-            val (textFiles, base64Files) = bundleRes.getOrThrow()
-            val commitRes = gitHubClient.commitCloudBundleAtomically(
-                config = gh,
-                textFiles = textFiles,
-                base64Files = base64Files,
-                attachments = emptyList(),
-                commitMessage = "chore(forge): sync skills, forge_agent.py & cloud render workflow"
+            bootstrapAndSyncConfig(gh)
+        }
+    }
+
+    private suspend fun bootstrapAndSyncConfig(gh: GitHubConfig) {
+        val state = _uiState.value
+        val bundleRes = runCatching {
+            CloudEngineTemplates.buildFullCloudSyncBundle(
+                context = getApplication(),
+                workspaceDir = gh.workspaceDir,
+                enabledSkills = state.skills,
+                brandKit = state.activeBrandKit,
+                jobId = "sync",
+                directorMode = state.activeProject.directorMode,
+                topic = state.activeProject.name,
+                width = state.activeProject.aspectRatio.width,
+                height = state.activeProject.aspectRatio.height,
+                fps = state.activeProject.fps,
+                durationSec = state.activeProject.durationSec,
+                voiceId = state.activeProject.voiceId
             )
+        }
+        if (bundleRes.isFailure) {
             _uiState.update {
                 it.copy(
                     isBootstrappingRepo = false,
-                    snackbarMessage = if (commitRes.isSuccess) {
-                        val armedCount = state.skills.count { s -> s.enabled }
-                        "Synced $armedCount skills + forge_agent.py + workflow to ${gh.repoSlug()}!"
-                    } else {
-                        "Sync failed: ${commitRes.exceptionOrNull()?.message?.take(120)}"
-                    }
+                    snackbarMessage = "Template error: ${bundleRes.exceptionOrNull()?.message}"
                 )
             }
-            verifyGitHubRepo()
+            return
+        }
+
+        val ensureRes = gitHubClient.ensureRepositoryExists(gh)
+        if (ensureRes.isFailure) {
+            _uiState.update {
+                it.copy(
+                    isBootstrappingRepo = false,
+                    snackbarMessage = "Bootstrap failed: ${ensureRes.exceptionOrNull()?.message?.take(120)}"
+                )
+            }
+            return
+        }
+        val repoCreated = ensureRes.getOrDefault(false)
+
+        val (textFiles, base64Files) = bundleRes.getOrThrow()
+        val commitRes = gitHubClient.commitCloudBundleAtomically(
+            config = gh,
+            textFiles = textFiles,
+            base64Files = base64Files,
+            attachments = emptyList(),
+            commitMessage = "chore(forge): sync skills, forge_agent.py & cloud render workflow"
+        )
+        val armedCount = state.skills.count { s -> s.enabled }
+        _uiState.update {
+            it.copy(
+                isBootstrappingRepo = false,
+                snackbarMessage = if (commitRes.isSuccess) {
+                    if (repoCreated) {
+                        "Created ${gh.repoSlug()} & synced $armedCount skills + engine!"
+                    } else {
+                        "Synced $armedCount skills + forge_agent.py + workflow to ${gh.repoSlug()}!"
+                    }
+                } else {
+                    "Sync failed: ${commitRes.exceptionOrNull()?.message?.take(120)}"
+                }
+            )
+        }
+        if (commitRes.isSuccess) {
+            verifyGitHubConfig(gh, showSnackbar = false)
         }
     }
 

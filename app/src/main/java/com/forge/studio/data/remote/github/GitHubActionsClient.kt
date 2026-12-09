@@ -9,6 +9,7 @@ import com.forge.studio.domain.model.MediaAttachment
 import com.forge.studio.domain.model.SkillFileEntry
 import com.forge.studio.domain.model.WorkspaceFile
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -68,27 +69,70 @@ class GitHubActionsClient {
     suspend fun verifyRepository(config: GitHubConfig): Result<RepoVerificationResult> = withContext(Dispatchers.IO) {
         runCatching {
             require(config.isConfigured()) { "GitHub token, username, and repository are required." }
-            val auth = "Bearer ${config.token}"
-            val repo = retrofitService.getRepository(auth, config.owner, config.repo)
+            val trimmedConfig = normalizeConfig(config)
+            val auth = "Bearer ${trimmedConfig.token}"
 
-            val hasWorkflow = fileExists(config, ".github/workflows/${config.workflowFile}")
-            val hasAgentPy = fileExists(config, "forge_agent.py")
-            val hasPackageJson = fileExists(config, "${config.workspaceDir.trim('/')}/package.json")
-            val secretNames = runCatching {
-                retrofitService.listRepoSecrets(auth, config.owner, config.repo).secrets.map { it.name }.toSet()
-            }.getOrDefault(emptySet())
-            val runs = runCatching { listWorkflowRuns(config).getOrDefault(emptyList()) }.getOrDefault(emptyList())
+            val userResp = retrofitService.getAuthenticatedUser(auth)
+            if (!userResp.isSuccessful) {
+                userResp.errorBody()?.close()
+                val msg = when (userResp.code()) {
+                    401 -> "Invalid or expired GitHub token (HTTP 401)"
+                    403 -> "GitHub token rejected or rate-limited (HTTP 403)"
+                    else -> "GitHub token check failed: HTTP ${userResp.code()}"
+                }
+                error(msg)
+            }
+            val authenticatedUser = userResp.body()?.login.orEmpty()
 
-            RepoVerificationResult(
-                repoFullName = repo.fullName,
-                defaultBranch = repo.defaultBranch,
-                hasRenderWorkflow = hasWorkflow,
-                hasForgeAgentPy = hasAgentPy,
-                hasEnginePackageJson = hasPackageJson,
-                armedSecretNames = secretNames,
-                recentRunsCount = runs.size
-            )
+            val repoResp = retrofitService.getRepositoryResponse(auth, trimmedConfig.owner, trimmedConfig.repo)
+            if (repoResp.code() == 404) {
+                repoResp.errorBody()?.close()
+                RepoVerificationResult(
+                    repoFullName = trimmedConfig.repoSlug(),
+                    defaultBranch = trimmedConfig.branch.ifBlank { "main" },
+                    hasRenderWorkflow = false,
+                    hasForgeAgentPy = false,
+                    hasEnginePackageJson = false,
+                    armedSecretNames = emptySet(),
+                    recentRunsCount = 0,
+                    authenticatedUser = authenticatedUser,
+                    repoExists = false
+                )
+            } else if (!repoResp.isSuccessful) {
+                repoResp.errorBody()?.close()
+                error("HTTP ${repoResp.code()} checking ${trimmedConfig.repoSlug()}")
+            } else {
+                val repo = repoResp.body() ?: error("Empty repository response for ${trimmedConfig.repoSlug()}")
+                buildVerifiedRepoResult(trimmedConfig, auth, repo, authenticatedUser)
+            }
         }
+    }
+
+    private suspend fun buildVerifiedRepoResult(
+        config: GitHubConfig,
+        auth: String,
+        repo: GitHubRepoResponse,
+        authenticatedUser: String
+    ): RepoVerificationResult {
+        val hasWorkflow = fileExists(config, ".github/workflows/${config.workflowFile}")
+        val hasAgentPy = fileExists(config, "forge_agent.py")
+        val hasPackageJson = fileExists(config, "${config.workspaceDir.trim('/')}/package.json")
+        val secretNames = runCatching {
+            retrofitService.listRepoSecrets(auth, config.owner, config.repo).secrets.map { it.name }.toSet()
+        }.getOrDefault(emptySet())
+        val runs = runCatching { listWorkflowRuns(config).getOrDefault(emptyList()) }.getOrDefault(emptyList())
+
+        return RepoVerificationResult(
+            repoFullName = repo.fullName.ifBlank { config.repoSlug() },
+            defaultBranch = repo.defaultBranch.ifBlank { config.branch.ifBlank { "main" } },
+            hasRenderWorkflow = hasWorkflow,
+            hasForgeAgentPy = hasAgentPy,
+            hasEnginePackageJson = hasPackageJson,
+            armedSecretNames = secretNames,
+            recentRunsCount = runs.size,
+            authenticatedUser = authenticatedUser,
+            repoExists = true
+        )
     }
 
     /**
@@ -246,6 +290,68 @@ class GitHubActionsClient {
         )
     }
 
+    suspend fun ensureRepositoryExists(config: GitHubConfig): Result<Boolean> = withContext(Dispatchers.IO) {
+        runCatching {
+            require(config.isConfigured()) { "GitHub token, username, and repository are required." }
+            val (_, created) = fetchOrCreateRepository(normalizeConfig(config))
+            created
+        }
+    }
+
+    private suspend fun fetchOrCreateRepository(config: GitHubConfig): Pair<GitHubRepoResponse, Boolean> {
+        val auth = "Bearer ${config.token}"
+        val repoResp = retrofitService.getRepositoryResponse(auth, config.owner, config.repo)
+        return when {
+            repoResp.code() == 404 -> {
+                repoResp.errorBody()?.close()
+                createUserRepository(config) to true
+            }
+            repoResp.isSuccessful -> {
+                val repo = repoResp.body() ?: error("Empty repository response for ${config.repoSlug()}")
+                repo to false
+            }
+            else -> {
+                repoResp.errorBody()?.close()
+                error("HTTP ${repoResp.code()} checking ${config.repoSlug()}")
+            }
+        }
+    }
+
+    private fun normalizeConfig(config: GitHubConfig): GitHubConfig = config.copy(
+        token = config.token.trim(),
+        owner = config.owner.trim(),
+        repo = config.repo.trim()
+    )
+
+    private suspend fun createUserRepository(config: GitHubConfig): GitHubRepoResponse {
+        val auth = "Bearer ${config.token}"
+        val resp = retrofitService.createUserRepository(
+            authHeader = auth,
+            request = GitHubCreateRepoRequest(
+                name = config.repo,
+                description = "Forge Cloud Render Engine (Remotion + FFmpeg + AI Skills)",
+                private = true,
+                autoInit = false
+            )
+        )
+        if (!resp.isSuccessful) {
+            val detail = runCatching { resp.errorBody()?.string()?.take(200) }.getOrNull().orEmpty()
+            val msg = when (resp.code()) {
+                401 -> "Invalid or expired GitHub token (HTTP 401)"
+                403 -> "GitHub token lacks repo creation permission (HTTP 403)"
+                422 -> "Unable to create repo '${config.repo}' (HTTP 422): $detail"
+                else -> "Failed creating repo '${config.repo}': HTTP ${resp.code()}"
+            }
+            error(msg)
+        }
+        return resp.body() ?: GitHubRepoResponse(
+            name = config.repo,
+            fullName = config.repoSlug(),
+            defaultBranch = config.branch.ifBlank { "main" },
+            private = true
+        )
+    }
+
     private suspend fun commitEntriesAtomically(
         config: GitHubConfig,
         textEntries: Map<String, String>,
@@ -255,83 +361,118 @@ class GitHubActionsClient {
     ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             require(config.isConfigured()) { "GitHub configuration incomplete." }
-            val branch = config.branch.ifBlank { "main" }
+            val trimmedConfig = normalizeConfig(config)
+            val branch = trimmedConfig.branch.ifBlank { "main" }
 
-            var baseCommitSha = getBranchHeadShaOrNull(config, branch)
+            var baseCommitSha = getBranchHeadShaOrNull(trimmedConfig, branch)
+            var initializedPath: String? = null
             if (baseCommitSha == null) {
-                val repo = executeJson<GitHubRepoResponse>(
-                    apiRequest("$API_BASE/repos/${config.owner}/${config.repo}", config.token).get().build()
-                )
-                val defaultHead = getBranchHeadShaOrNull(config, repo.defaultBranch)
+                val (repo, _) = fetchOrCreateRepository(trimmedConfig)
+
+                val defaultHead = if (repo.defaultBranch.isNotBlank()) {
+                    getBranchHeadShaOrNull(trimmedConfig, repo.defaultBranch)
+                } else {
+                    null
+                }
                 if (defaultHead != null) {
-                    createBranchRef(config, branch, defaultHead)
+                    if (repo.defaultBranch != branch) {
+                        createBranchRef(trimmedConfig, branch, defaultHead)
+                    }
                     baseCommitSha = defaultHead
                 } else {
-                    val firstText = textEntries.entries.firstOrNull()
-                        ?: error("Cannot initialize empty repository with no files.")
+                    val (initPath, initBytes) = firstEntryForInit(textEntries, base64Entries, binaryEntries)
                     putFileViaContentsApi(
-                        config,
-                        firstText.key,
-                        firstText.value.toByteArray(Charsets.UTF_8),
-                        branch,
-                        commitMessage
+                        config = trimmedConfig,
+                        repoPath = initPath,
+                        contentBytes = initBytes,
+                        branch = branch,
+                        message = commitMessage,
+                        retryOn404 = true
                     )
-                    baseCommitSha = getBranchHeadShaOrNull(config, branch)
+                    initializedPath = initPath
+                    baseCommitSha = getBranchHeadShaOrNull(trimmedConfig, branch)
                         ?: error("Failed to initialize branch $branch.")
                 }
             }
 
             val baseCommit = executeJson<GitHubCommitResponse>(
                 apiRequest(
-                    "$API_BASE/repos/${config.owner}/${config.repo}/git/commits/$baseCommitSha",
-                    config.token
+                    "$API_BASE/repos/${trimmedConfig.owner}/${trimmedConfig.repo}/git/commits/$baseCommitSha",
+                    trimmedConfig.token
                 ).get().build()
             )
 
             val treeEntries = mutableListOf<GitHubTreeEntryRequest>()
             textEntries.forEach { (path, content) ->
-                val blobSha = createBlob(config, content, "utf-8")
-                treeEntries += GitHubTreeEntryRequest(path = path, sha = blobSha)
+                if (path != initializedPath) {
+                    val blobSha = createBlob(trimmedConfig, content, "utf-8")
+                    treeEntries += GitHubTreeEntryRequest(path = path, sha = blobSha)
+                }
             }
             base64Entries.forEach { (path, b64) ->
-                val blobSha = createBlob(config, b64, "base64")
-                treeEntries += GitHubTreeEntryRequest(path = path, sha = blobSha)
+                if (path != initializedPath) {
+                    val blobSha = createBlob(trimmedConfig, b64, "base64")
+                    treeEntries += GitHubTreeEntryRequest(path = path, sha = blobSha)
+                }
             }
             binaryEntries.forEach { (path, bytes) ->
-                val b64 = Base64.getEncoder().encodeToString(bytes)
-                val blobSha = createBlob(config, b64, "base64")
-                treeEntries += GitHubTreeEntryRequest(path = path, sha = blobSha)
+                if (path != initializedPath) {
+                    val b64 = Base64.getEncoder().encodeToString(bytes)
+                    val blobSha = createBlob(trimmedConfig, b64, "base64")
+                    treeEntries += GitHubTreeEntryRequest(path = path, sha = blobSha)
+                }
             }
 
-            val treeReq = GitHubCreateTreeRequest(baseTree = baseCommit.tree.sha, tree = treeEntries)
-            val newTree = executeJson<GitHubShaResponse>(
-                apiRequest("$API_BASE/repos/${config.owner}/${config.repo}/git/trees", config.token)
-                    .post(json.encodeToString(treeReq).toRequestBody(jsonMediaType))
-                    .build()
-            )
+            if (treeEntries.isEmpty() && initializedPath != null) {
+                baseCommitSha
+            } else {
+                val treeReq = GitHubCreateTreeRequest(baseTree = baseCommit.tree.sha, tree = treeEntries)
+                val newTree = executeJson<GitHubShaResponse>(
+                    apiRequest("$API_BASE/repos/${trimmedConfig.owner}/${trimmedConfig.repo}/git/trees", trimmedConfig.token)
+                        .post(json.encodeToString(treeReq).toRequestBody(jsonMediaType))
+                        .build()
+                )
 
-            val commitReq = GitHubCreateCommitRequest(
-                message = commitMessage,
-                tree = newTree.sha,
-                parents = listOf(baseCommitSha)
-            )
-            val newCommit = executeJson<GitHubShaResponse>(
-                apiRequest("$API_BASE/repos/${config.owner}/${config.repo}/git/commits", config.token)
-                    .post(json.encodeToString(commitReq).toRequestBody(jsonMediaType))
-                    .build()
-            )
+                val commitReq = GitHubCreateCommitRequest(
+                    message = commitMessage,
+                    tree = newTree.sha,
+                    parents = listOf(baseCommitSha)
+                )
+                val newCommit = executeJson<GitHubShaResponse>(
+                    apiRequest("$API_BASE/repos/${trimmedConfig.owner}/${trimmedConfig.repo}/git/commits", trimmedConfig.token)
+                        .post(json.encodeToString(commitReq).toRequestBody(jsonMediaType))
+                        .build()
+                )
 
-            val refPatchBody = buildJsonObject {
-                put("sha", newCommit.sha)
-                put("force", false)
-            }.toString()
-            executeRaw(
-                apiRequest("$API_BASE/repos/${config.owner}/${config.repo}/git/refs/heads/$branch", config.token)
-                    .patch(refPatchBody.toRequestBody(jsonMediaType))
-                    .build()
-            )
-            newCommit.sha
+                val refPatchBody = buildJsonObject {
+                    put("sha", newCommit.sha)
+                    put("force", false)
+                }.toString()
+                executeRaw(
+                    apiRequest("$API_BASE/repos/${trimmedConfig.owner}/${trimmedConfig.repo}/git/refs/heads/$branch", trimmedConfig.token)
+                        .patch(refPatchBody.toRequestBody(jsonMediaType))
+                        .build()
+                )
+                newCommit.sha
+            }
         }
+    }
+
+    private fun firstEntryForInit(
+        textEntries: Map<String, String>,
+        base64Entries: Map<String, String>,
+        binaryEntries: Map<String, ByteArray>
+    ): Pair<String, ByteArray> {
+        textEntries.entries.firstOrNull()?.let {
+            return it.key to it.value.toByteArray(Charsets.UTF_8)
+        }
+        base64Entries.entries.firstOrNull()?.let {
+            return it.key to Base64.getDecoder().decode(it.value)
+        }
+        binaryEntries.entries.firstOrNull()?.let {
+            return it.key to it.value
+        }
+        error("Cannot initialize empty repository with no files.")
     }
 
     suspend fun triggerWorkflowDispatch(
@@ -541,12 +682,13 @@ class GitHubActionsClient {
         )
     }
 
-    private fun putFileViaContentsApi(
+    private suspend fun putFileViaContentsApi(
         config: GitHubConfig,
         repoPath: String,
         contentBytes: ByteArray,
         branch: String,
-        message: String
+        message: String,
+        retryOn404: Boolean = false
     ) {
         val url = "$API_BASE/repos/${config.owner}/${config.repo}/contents/${repoPath.trimStart('/')}"
         val existingSha = apiClient.newCall(apiRequest("$url?ref=$branch", config.token).get().build())
@@ -557,13 +699,32 @@ class GitHubActionsClient {
                     }.getOrNull()
                 } else null
             }
-        val req = GitHubPutContentRequest(
-            message = message,
-            content = Base64.getEncoder().encodeToString(contentBytes),
-            branch = branch,
-            sha = existingSha
+        val reqBody = json.encodeToString(
+            GitHubPutContentRequest(
+                message = message,
+                content = Base64.getEncoder().encodeToString(contentBytes),
+                branch = branch,
+                sha = existingSha
+            )
         )
-        executeRaw(apiRequest(url, config.token).put(json.encodeToString(req).toRequestBody(jsonMediaType)).build())
+        val maxAttempts = if (retryOn404) 3 else 1
+        for (attempt in 1..maxAttempts) {
+            val request = apiRequest(url, config.token).put(reqBody.toRequestBody(jsonMediaType)).build()
+            var ok = false
+            var code = 0
+            var bodyStr = ""
+            apiClient.newCall(request).execute().use { resp ->
+                ok = resp.isSuccessful
+                code = resp.code
+                if (!ok) bodyStr = resp.body?.string().orEmpty()
+            }
+            if (ok) return
+            if (retryOn404 && code == 404 && attempt < maxAttempts) {
+                delay(500)
+            } else {
+                error("GitHub API $code on ${request.url.encodedPath}: ${bodyStr.take(400)}")
+            }
+        }
     }
 
     private fun createBlob(config: GitHubConfig, content: String, encoding: String): String {

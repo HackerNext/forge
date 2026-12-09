@@ -4,12 +4,27 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 @Serializable
+data class GitHubUserResponse(
+    val id: Long = 0,
+    val login: String = "",
+    val name: String? = null
+)
+
+@Serializable
 data class GitHubRepoResponse(
     val id: Long = 0,
     val name: String = "",
     @SerialName("full_name") val fullName: String = "",
     @SerialName("default_branch") val defaultBranch: String = "main",
     val private: Boolean = false
+)
+
+@Serializable
+data class GitHubCreateRepoRequest(
+    val name: String,
+    val description: String = "Forge Cloud Render Engine",
+    val private: Boolean = true,
+    @SerialName("auto_init") val autoInit: Boolean = false
 )
 
 @Serializable
@@ -186,7 +201,9 @@ data class RepoVerificationResult(
     val hasForgeAgentPy: Boolean,
     val hasEnginePackageJson: Boolean,
     val armedSecretNames: Set<String>,
-    val recentRunsCount: Int
+    val recentRunsCount: Int,
+    val authenticatedUser: String = "",
+    val repoExists: Boolean = true
 )
 
 data class ExtractedArtifactResult(

@@ -175,20 +175,37 @@ fun CloudEngineScreen(
                             .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        StatusBadge(label = info.repoFullName, color = ForgeColors.EmeraldOk, showDot = true)
-                        StatusBadge(
-                            label = if (info.hasRenderWorkflow) "forge-render.yml OK" else "Needs Sync",
-                            color = if (info.hasRenderWorkflow) ForgeColors.EmeraldOk else ForgeColors.AmberWarn
-                        )
-                        StatusBadge(
-                            label = if (info.hasForgeAgentPy) "forge_agent.py OK" else "Needs Sync",
-                            color = if (info.hasForgeAgentPy) ForgeColors.EmeraldOk else ForgeColors.AmberWarn
-                        )
-                        listOf("GEMINI_API_KEY", "PEXELS_API_KEY", "ELEVENLABS_API_KEY", "FAL_KEY").forEach { sec ->
-                            val armed = sec in info.armedSecretNames
+                        if (info.repoExists) {
+                            StatusBadge(label = info.repoFullName, color = ForgeColors.EmeraldOk, showDot = true)
                             StatusBadge(
-                                label = if (armed) "Secret:$sec" else "Missing:$sec",
-                                color = if (armed) ForgeColors.ElectricCyan else ForgeColors.TextMuted
+                                label = if (info.hasRenderWorkflow) "forge-render.yml OK" else "Needs Sync",
+                                color = if (info.hasRenderWorkflow) ForgeColors.EmeraldOk else ForgeColors.AmberWarn
+                            )
+                            StatusBadge(
+                                label = if (info.hasForgeAgentPy) "forge_agent.py OK" else "Needs Sync",
+                                color = if (info.hasForgeAgentPy) ForgeColors.EmeraldOk else ForgeColors.AmberWarn
+                            )
+                            listOf("GEMINI_API_KEY", "PEXELS_API_KEY", "ELEVENLABS_API_KEY", "FAL_KEY").forEach { sec ->
+                                val armed = sec in info.armedSecretNames
+                                StatusBadge(
+                                    label = if (armed) "Secret:$sec" else "Missing:$sec",
+                                    color = if (armed) ForgeColors.ElectricCyan else ForgeColors.TextMuted
+                                )
+                            }
+                        } else {
+                            val tokenLabel = if (info.authenticatedUser.isNotBlank()) {
+                                "Token Verified (@${info.authenticatedUser})"
+                            } else {
+                                "Token Verified"
+                            }
+                            StatusBadge(label = tokenLabel, color = ForgeColors.EmeraldOk, showDot = true)
+                            StatusBadge(
+                                label = "${info.repoFullName} (Not Bootstrapped)",
+                                color = ForgeColors.AmberWarn
+                            )
+                            StatusBadge(
+                                label = "Tap Bootstrap / Sync Engine",
+                                color = ForgeColors.ElectricCyan
                             )
                         }
                     }
@@ -197,10 +214,7 @@ fun CloudEngineScreen(
                 Spacer(Modifier.height(12.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     ElasticGlassOutlinedButton(
-                        onClick = {
-                            viewModel.saveEngineSettings(engineDraft)
-                            viewModel.verifyGitHubRepo()
-                        },
+                        onClick = { viewModel.saveAndVerifyGitHubRepo(engineDraft) },
                         enabled = !uiState.isVerifyingRepo,
                         accentColor = ForgeColors.ElectricCyan,
                         modifier = Modifier.weight(1f)
@@ -215,10 +229,7 @@ fun CloudEngineScreen(
                     }
 
                     ElasticClayButton(
-                        onClick = {
-                            viewModel.saveEngineSettings(engineDraft)
-                            viewModel.bootstrapAndSyncForgeEngine()
-                        },
+                        onClick = { viewModel.saveAndBootstrapForgeEngine(engineDraft) },
                         enabled = !uiState.isBootstrappingRepo,
                         containerColor = ForgeColors.MoltenOrange,
                         modifier = Modifier.weight(1f)
