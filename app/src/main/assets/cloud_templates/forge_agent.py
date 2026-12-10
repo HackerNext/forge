@@ -27,6 +27,7 @@ import time
 import zlib
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import requests
 
@@ -72,15 +73,13 @@ MIXED_CHARACTER_VOICES = [
 ]
 
 PREFERRED_GEMINI_MODELS = [
-    "gemini-3-flash-preview",
-    "gemini-3.1-pro-preview",
-    "gemini-2.5-flash-latest",
-    "gemini-2.5-flash",
-    "gemini-2.5-pro",
-    "gemini-3-flash",
-    "gemini-3-pro",
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
     "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
 ]
+PAID_ONLY_GEMINI_TOKENS = ("carbon", "argon", "neon", "pro", "ultra")
 _RESOLVED_GEMINI_MODEL: str | None = None
 _DISCOVERED_GEMINI_MODELS: list[str] | None = None
 
@@ -290,22 +289,44 @@ def _is_non_text_gemini_model(model_id: str) -> bool:
     lower = model_id.lower()
     return any(
         tok in lower
-        for tok in ("embedding", "imagen", "veo", "aqa", "tts", "live", "native-audio", "robotics", "image")
+        for tok in (
+            "embedding",
+            "imagen",
+            "veo",
+            "aqa",
+            "tts",
+            "live",
+            "native-audio",
+            "robotics",
+            "image",
+            "computer-use",
+            "deep-research",
+        )
     )
 
 
+def _is_paid_only_gemini_model(model_id: str) -> bool:
+    lower = model_id.lower()
+    return any(tok in lower for tok in PAID_ONLY_GEMINI_TOKENS)
+
+
 def _rank_discovered_models(available: list[str]) -> list[str]:
+    eligible = [
+        m
+        for m in available
+        if not _is_non_text_gemini_model(m) and not _is_paid_only_gemini_model(m)
+    ]
     prioritized: list[str] = []
     for pref in PREFERRED_GEMINI_MODELS:
-        if pref in available and pref not in prioritized:
+        if pref in eligible and pref not in prioritized:
             prioritized.append(pref)
-    remaining_flash_pro = [
-        m for m in available if m not in prioritized and ("flash" in m.lower() or "pro" in m.lower())
+    remaining_flash = [
+        m for m in eligible if m not in prioritized and "flash" in m.lower()
     ]
     remaining_other = [
-        m for m in available if m not in prioritized and m not in remaining_flash_pro
+        m for m in eligible if m not in prioritized and m not in remaining_flash
     ]
-    return prioritized + remaining_flash_pro + remaining_other
+    return prioritized + remaining_flash + remaining_other
 
 
 def _discover_gemini_models(api_key: str) -> list[str]:
@@ -313,33 +334,96 @@ def _discover_gemini_models(api_key: str) -> list[str]:
     if _DISCOVERED_GEMINI_MODELS is not None:
         return _DISCOVERED_GEMINI_MODELS
 
-    list_url = f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}"
-    try:
-        resp = requests.get(list_url, timeout=25)
-    except Exception as exc:
-        print(f"[forge_agent] Gemini ListModels request warning: {exc}", file=sys.stderr)
-        _DISCOVERED_GEMINI_MODELS = []
-        return []
+    base_url = f"https://generativelanguage.googleapis.com/v1beta/models?key={quote(api_key, safe='')}&pageSize=100"
+    raw_models: list[dict[str, Any]] = []
+    page_token = ""
 
-    if not resp.ok:
-        raise RuntimeError(f"Gemini ListModels failed with HTTP {resp.status_code}: {resp.text}")
+    for _ in range(10):
+        list_url = f"{base_url}&pageToken={quote(page_token, safe='')}" if page_token else base_url
+        try:
+            resp = requests.get(list_url, timeout=25)
+        except Exception as exc:
+            print(f"[forge_agent] Gemini ListModels request warning: {exc}", file=sys.stderr)
+            if not raw_models:
+                _DISCOVERED_GEMINI_MODELS = []
+                return []
+            break
 
-    models = resp.json().get("models", [])
+        if not resp.ok:
+            print(
+                f"[forge_agent] Gemini ListModels HTTP {resp.status_code} warning; "
+                f"falling back to Free-Tier model list: {resp.text[:300]}",
+                file=sys.stderr,
+            )
+            if not raw_models:
+                _DISCOVERED_GEMINI_MODELS = []
+                return []
+            break
+
+        try:
+            body = resp.json()
+        except Exception as exc:
+            print(f"[forge_agent] Gemini ListModels JSON warning: {exc}", file=sys.stderr)
+            if not raw_models:
+                _DISCOVERED_GEMINI_MODELS = []
+                return []
+            break
+
+        page_models = body.get("models", [])
+        if isinstance(page_models, list):
+            raw_models.extend(item for item in page_models if isinstance(item, dict))
+        page_token = str(body.get("nextPageToken") or "").strip()
+        if not page_token:
+            break
+
     available: list[str] = []
-    for m in models:
+    for m in raw_models:
         name = str(m.get("name") or "").removeprefix("models/").strip()
         methods = m.get("supportedGenerationMethods") or []
         if (
             name.lower().startswith("gemini-")
             and "generateContent" in methods
             and not _is_non_text_gemini_model(name)
+            and not _is_paid_only_gemini_model(name)
         ):
             available.append(name)
 
     ranked = _rank_discovered_models(available)
-    print(f"[forge_agent] Discovered {len(ranked)} active Gemini models: {ranked[:10]}", flush=True)
+    print(f"[forge_agent] Discovered {len(ranked)} active free-tier Gemini models: {ranked[:10]}", flush=True)
     _DISCOVERED_GEMINI_MODELS = ranked
     return ranked
+
+
+def _build_gemini_candidates(
+    discovered: list[str],
+    explicit_model: str | None = None,
+    env_model: str | None = None,
+) -> list[str]:
+    """Build ordered, deduplicated Free-Tier Gemini model candidates."""
+    candidates: list[str] = []
+
+    def _add(raw_id: str | None, source_label: str | None = None) -> None:
+        normalized = _normalize_gemini_model(raw_id)
+        if not normalized:
+            return
+        if _is_paid_only_gemini_model(normalized) or _is_non_text_gemini_model(normalized):
+            if source_label:
+                print(
+                    f"[forge_agent] Ignoring excluded {source_label} '{normalized}'.",
+                    file=sys.stderr,
+                )
+            return
+        if normalized not in candidates:
+            candidates.append(normalized)
+
+    _add(explicit_model, "explicit model")
+    _add(_RESOLVED_GEMINI_MODEL)
+    _add(env_model, "GEMINI_MODEL")
+    for m in discovered:
+        _add(m)
+    for m in PREFERRED_GEMINI_MODELS:
+        _add(m)
+    return candidates
 
 
 def call_gemini(
@@ -356,17 +440,11 @@ def call_gemini(
 
     parts: list[dict[str, Any]] = [{"text": prompt}]
     discovered = _discover_gemini_models(api_key)
-    candidates: list[str] = []
-    explicit = _normalize_gemini_model(model or os.environ.get("GEMINI_MODEL", ""))
-    if _RESOLVED_GEMINI_MODEL:
-        candidates.append(_RESOLVED_GEMINI_MODEL)
-    if explicit and explicit not in candidates and (not discovered or explicit in discovered):
-        candidates.append(explicit)
-    for m in discovered:
-        if m not in candidates:
-            candidates.append(m)
-    if not candidates:
-        candidates = list(PREFERRED_GEMINI_MODELS)
+    candidates = _build_gemini_candidates(
+        discovered=discovered,
+        explicit_model=model,
+        env_model=os.environ.get("GEMINI_MODEL", ""),
+    )
 
     tried: list[str] = []
     errors: list[str] = []
@@ -391,14 +469,23 @@ def call_gemini(
         for attempt in range(1, 4):
             try:
                 resp = requests.post(url, json=payload, timeout=160)
-                if resp.status_code in {429, 500, 502, 503, 504} and attempt < 3:
+                if resp.status_code == 400 and "temperature" in gen_cfg and "temperature" in resp.text.lower():
+                    gen_cfg.pop("temperature", None)
+                    resp = requests.post(url, json=payload, timeout=160)
+                if resp.status_code in {429, 404, 503}:
+                    err_line = f"[{candidate}] HTTP {resp.status_code}: {resp.text}"
+                    errors.append(err_line)
+                    print(
+                        f"[forge_agent] Gemini HTTP {resp.status_code} ({candidate}); "
+                        "retrying with next model...",
+                        file=sys.stderr,
+                    )
+                    break
+                if resp.status_code in {500, 502, 504} and attempt < 3:
                     wait_s = attempt * 3
                     print(f"[forge_agent] Gemini HTTP {resp.status_code} ({candidate}); retrying in {wait_s}s...", file=sys.stderr)
                     time.sleep(wait_s)
                     continue
-                if resp.status_code == 400 and "temperature" in gen_cfg and "temperature" in resp.text.lower():
-                    gen_cfg.pop("temperature", None)
-                    resp = requests.post(url, json=payload, timeout=160)
                 if not resp.ok:
                     err_line = f"[{candidate}] HTTP {resp.status_code}: {resp.text}"
                     errors.append(err_line)
@@ -434,6 +521,7 @@ def call_gemini(
                 print(f"[forge_agent] Gemini call exception ({candidate}): {exc}", file=sys.stderr)
                 break
 
+    _RESOLVED_GEMINI_MODEL = None
     detail = "\n".join(errors) if errors else "No generateContent models responded."
     raise RuntimeError(f"All Gemini models failed ({tried}). Exact API errors:\n{detail}")
 
