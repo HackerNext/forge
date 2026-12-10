@@ -174,8 +174,8 @@ class ResilientDns(
         }
 
         // Literal IP mapping avoids recursing into ResilientDns or failing when system DNS is dead.
-        private val bootstrapDns = Dns { hostname ->
-            when (hostname) {
+        private val bootstrapDns: Dns = object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> = when (hostname) {
                 "8.8.8.8", "dns.google" -> listOf(
                     InetAddress.getByAddress(hostname, byteArrayOf(8, 8, 8, 8))
                 )
