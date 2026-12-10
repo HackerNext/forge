@@ -1,4 +1,4 @@
-name: Forge Cloud Remotion + FFmpeg Engine
+name: Forge Motion-Comic Cloud Engine
 
 on:
   workflow_dispatch:
@@ -8,27 +8,27 @@ on:
         required: true
         type: string
       workspace_dir:
-        description: "Directory containing the Remotion project"
+        description: "Working directory for job spec and artifacts"
         required: false
-        default: "remotion-engine"
+        default: "work"
         type: string
       composition_id:
-        description: "Remotion composition ID to render"
+        description: "Composition identifier"
         required: false
         default: "Main"
         type: string
       render_mode:
-        description: "autonomous | footage | remotion_then_ffmpeg"
+        description: "autonomous | footage"
         required: false
         default: "autonomous"
         type: string
       codec:
-        description: "h264 | h265 | vp8 | gif"
+        description: "Target video codec (h264)"
         required: false
         default: "h264"
         type: string
       crf:
-        description: "Encoding quality CRF"
+        description: "FFmpeg x264 quality CRF"
         required: false
         default: "18"
         type: string
@@ -48,19 +48,19 @@ on:
         default: "1920"
         type: string
       prompt:
-        description: "User prompt / creative brief"
+        description: "User prompt / story brief"
         required: false
         default: ""
         type: string
       duration_sec:
-        description: "Target duration in seconds"
+        description: "Target duration hint in seconds"
         required: false
-        default: "20"
+        default: "45"
         type: string
 
 jobs:
   render:
-    name: Forge 5-Stage Autonomous Video Pipeline
+    name: Forge Motion-Comic Pipeline
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -79,50 +79,34 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js 20
-        uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-
       - name: Setup Python 3.11
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
-      - name: Install FFmpeg, Chromium libs, fonts, and Python/Node deps
+      - name: Install FFmpeg and Python deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2t64 fonts-liberation fonts-dejavu-core || sudo apt-get install -y ffmpeg libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2 fonts-liberation fonts-dejavu-core
-          sudo apt-get install -y fonts-inter || true
+          sudo apt-get install -y ffmpeg
           python3 -m pip install --upgrade pip
-          if [ -f requirements.txt ]; then pip install -r requirements.txt; else pip install "edge-tts>=7.0.0" requests pyyaml; fi
-          cd "${{ inputs.workspace_dir }}" && npm install --no-audit --no-fund
+          pip install "edge-tts>=7.0.0" requests
 
-      - name: "Step 1: Vision & Planning"
+      - name: "Step 1: Storyboard & Character Bible"
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-        run: python3 forge_agent.py --stage plan --workspace-dir "${{ inputs.workspace_dir }}" --composition-id "${{ inputs.composition_id }}"
+        run: python3 forge_agent.py --stage plan --workspace-dir "${{ inputs.workspace_dir }}"
 
-      - name: "Step 2: Voice & Assets"
+      - name: "Step 2: Voice & Zelva Subtitles"
+        run: python3 forge_agent.py --stage audio --workspace-dir "${{ inputs.workspace_dir }}" --width "${{ inputs.width }}" --height "${{ inputs.height }}" --fps "${{ inputs.fps }}"
+
+      - name: "Step 3: Cloudflare FLUX Keyframe Assets"
         env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
-          ELEVENLABS_API_KEY: ${{ secrets.ELEVENLABS_API_KEY }}
-          FAL_KEY: ${{ secrets.FAL_KEY }}
-        run: python3 forge_agent.py --stage assets --workspace-dir "${{ inputs.workspace_dir }}" --composition-id "${{ inputs.composition_id }}"
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: python3 forge_agent.py --stage images --workspace-dir "${{ inputs.workspace_dir }}"
 
-      - name: "Step 3: FFmpeg Rough-Cut & Audio Mix"
-        run: python3 forge_agent.py --stage ffmpeg_cut --workspace-dir "${{ inputs.workspace_dir }}" --composition-id "${{ inputs.composition_id }}"
-
-      - name: "Step 4: Remotion Codegen & Render"
-        env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-        run: python3 forge_agent.py --stage remotion_render --workspace-dir "${{ inputs.workspace_dir }}" --composition-id "${{ inputs.composition_id }}" --codec "${{ inputs.codec }}" --crf "${{ inputs.crf }}"
-
-      - name: "Step 5: Self-Verification QA Loop"
-        env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-        run: python3 forge_agent.py --stage visual_qa --workspace-dir "${{ inputs.workspace_dir }}" --composition-id "${{ inputs.composition_id }}" --codec "${{ inputs.codec }}" --crf "${{ inputs.crf }}"
+      - name: "Step 4: FFmpeg Motion-Comic Assembly"
+        run: python3 forge_agent.py --stage assemble --workspace-dir "${{ inputs.workspace_dir }}" --crf "${{ inputs.crf }}" --width "${{ inputs.width }}" --height "${{ inputs.height }}" --fps "${{ inputs.fps }}"
 
       - name: Upload Final Render Artifacts
         if: always()
@@ -130,20 +114,15 @@ jobs:
         with:
           name: forge-render-${{ inputs.job_id }}
           path: |
-            ${{ inputs.workspace_dir }}/out/final_reel.mp4
-            ${{ inputs.workspace_dir }}/out/draft.mp4
-            ${{ inputs.workspace_dir }}/out/forge_final.mp4
-            ${{ inputs.workspace_dir }}/out/forge_draft.mp4
-            ${{ inputs.workspace_dir }}/out/storyboard.json
-            ${{ inputs.workspace_dir }}/out/qa_report.json
-            ${{ inputs.workspace_dir }}/out/probe.json
-            ${{ inputs.workspace_dir }}/out/render_report.json
-            ${{ inputs.workspace_dir }}/out/diagnostics.json
-            ${{ inputs.workspace_dir }}/out/qa_frames/*.png
-            ${{ inputs.workspace_dir }}/public/captions.json
-            ${{ inputs.workspace_dir }}/public/word_timestamps.json
-            ${{ inputs.workspace_dir }}/public/assets_manifest.json
-            ${{ inputs.workspace_dir }}/src/MainVideo.tsx
-            ${{ inputs.workspace_dir }}/src/Root.tsx
-            ${{ inputs.workspace_dir }}/out/*.log
+            output.mp4
+            captions.ass
+            bgm.mp3
+            work/storyboard.json
+            work/captions_words.json
+            work/qa_report.json
+            work/probe.json
+            work/render_report.json
+            work/diagnostics.json
+            work/beat_*.jpg
+            work/qa_frames/*.png
           if-no-files-found: warn
