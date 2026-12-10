@@ -1,6 +1,7 @@
 package com.forge.studio.domain.engine
 
 import com.forge.studio.data.local.RenderStorage
+import com.forge.studio.data.remote.github.CloudGitHubClient
 import com.forge.studio.data.remote.github.GitHubActionsClient
 import com.forge.studio.data.remote.llm.LlmClientFactory
 import com.forge.studio.data.remote.llm.LlmToolCall
@@ -27,6 +28,7 @@ import com.forge.studio.domain.model.SubtitleCue
 import com.forge.studio.domain.model.ToolCallRecord
 import com.forge.studio.domain.model.ToolCallStatus
 import com.forge.studio.domain.model.WorkspaceFile
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.serialization.encodeToString
@@ -40,16 +42,19 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import java.io.IOException
+import java.net.UnknownHostException
 import java.time.Instant
 import java.util.UUID
 
 data class AgentRunCallbacks(
     val onProjectUpdated: (ForgeProject) -> Unit,
-    val onPhaseChanged: (AgentPhase, String) -> Unit
+    val onPhaseChanged: (AgentPhase, String) -> Unit,
+    val onNetworkFallbackToCloud: (String) -> Unit = {}
 )
 
 class VideoAgentOrchestrator(
-    private val gitHubClient: GitHubActionsClient,
+    private val gitHubClient: CloudGitHubClient,
     private val llmClientFactory: LlmClientFactory,
     private val projectStore: RenderStorage
 ) {
@@ -72,7 +77,7 @@ class VideoAgentOrchestrator(
         gitHubConfig: GitHubConfig,
         callbacks: AgentRunCallbacks,
         directorContextNote: String = "",
-        cloudBundleSyncProvider: ((ForgeProject, String) -> Pair<Map<String, String>, Map<String, String>>?)? = null
+        cloudBundleSyncProvider: ((ForgeProject, String, Boolean) -> Pair<Map<String, String>, Map<String, String>>?)? = null
     ): ForgeProject {
         val cleanPrompt = userPrompt.trim()
         var project = initialProject.copy(
@@ -101,20 +106,55 @@ class VideoAgentOrchestrator(
 
         var cloudApprovalGrantedForRun = false
         var hasCommittedInRun = false
+        var hasLocalTsxEdits = false
 
         for (turn in 1..MAX_TURNS) {
             callbacks.onPhaseChanged(AgentPhase.THINKING, "Agent turn $turn/$MAX_TURNS · Reasoning...")
 
             val responseResult = llmClient.completeTurn(systemPrompt, conversation)
             if (responseResult.isFailure) {
-                val errMsg = responseResult.exceptionOrNull()?.message ?: "LLM request failed"
+                val err = responseResult.exceptionOrNull()
+                if (err is CancellationException) throw err
+
+                val errMsg = err?.message ?: "LLM request failed"
+                if (isNetworkOrDnsFailure(err) && gitHubConfig.isConfigured()) {
+                    val fallbackTopic = cleanPrompt.ifBlank {
+                        project.lastPrompt.ifBlank { project.storyboard?.title ?: project.name }
+                    }
+                    val fallbackNotice = AgentMessage(
+                        role = MessageRole.SYSTEM_EVENT,
+                        content = "Local AI network/DNS error ($errMsg). Automatically falling back to GitHub Actions (${gitHubConfig.repoSlug()}) for remote Stage A + Stage B Cloud Render."
+                    )
+                    project = project.copy(messages = project.messages + fallbackNotice)
+                    callbacks.onProjectUpdated(project)
+                    callbacks.onPhaseChanged(
+                        AgentPhase.RENDERING_CLOUD,
+                        "Local Gemini unreachable — dispatching prompt to GitHub Actions..."
+                    )
+                    callbacks.onNetworkFallbackToCloud(fallbackTopic)
+
+                    return executeDirectCloudFallback(
+                        project = project,
+                        topic = fallbackTopic,
+                        gitHubConfig = gitHubConfig,
+                        preserveCustomTsx = hasLocalTsxEdits,
+                        cloudBundleSyncProvider = cloudBundleSyncProvider,
+                        callbacks = callbacks
+                    )
+                }
+
+                val finalErrMsg = if (isNetworkOrDnsFailure(err) && !gitHubConfig.isConfigured()) {
+                    "Local AI network/DNS error ($errMsg). Configure GitHub Token & Username in Engine to enable automatic Cloud Autonomous Render fallback."
+                } else {
+                    errMsg
+                }
                 val sysErr = AgentMessage(
                     role = MessageRole.SYSTEM_EVENT,
-                    content = "Agent halted: $errMsg"
+                    content = "Agent halted: $finalErrMsg"
                 )
                 project = project.copy(messages = project.messages + sysErr)
                 callbacks.onProjectUpdated(project)
-                callbacks.onPhaseChanged(AgentPhase.ERROR, errMsg)
+                callbacks.onPhaseChanged(AgentPhase.ERROR, finalErrMsg)
                 return project
             }
 
@@ -213,6 +253,12 @@ class VideoAgentOrchestrator(
                 val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
 
                 project = execResult.updatedProject
+                if (!execResult.isError &&
+                    tc.name in setOf("write_file", "edit_file") &&
+                    tc.arguments.str("path")?.startsWith("src/") == true
+                ) {
+                    hasLocalTsxEdits = true
+                }
                 updatedRecords[idx] = updatedRecords[idx].copy(
                     status = if (execResult.isError) ToolCallStatus.FAILED else ToolCallStatus.SUCCEEDED,
                     outputSummary = execResult.summary,
@@ -330,6 +376,86 @@ class VideoAgentOrchestrator(
         current
     }
 
+    private suspend fun executeDirectCloudFallback(
+        project: ForgeProject,
+        topic: String,
+        gitHubConfig: GitHubConfig,
+        preserveCustomTsx: Boolean,
+        cloudBundleSyncProvider: ((ForgeProject, String, Boolean) -> Pair<Map<String, String>, Map<String, String>>?)?,
+        callbacks: AgentRunCallbacks
+    ): ForgeProject {
+        var current = project
+        val jobId = "fg_${System.currentTimeMillis().toString().takeLast(7)}_${UUID.randomUUID().toString().take(4)}"
+
+        val bundle = cloudBundleSyncProvider?.invoke(current, jobId, preserveCustomTsx)
+        val commitRes = if (bundle != null) {
+            gitHubClient.commitCloudBundleAtomically(
+                config = gitHubConfig,
+                textFiles = bundle.first,
+                base64Files = bundle.second,
+                attachments = current.attachments,
+                commitMessage = "forge: cloud direct-launch fallback ($jobId)"
+            )
+        } else {
+            gitHubClient.commitWorkspaceAtomically(
+                config = gitHubConfig,
+                workspaceFiles = current.files,
+                attachments = current.attachments,
+                commitMessage = "forge: cloud direct-launch fallback ($jobId)"
+            )
+        }
+
+        if (commitRes.isFailure) {
+            val commitErr = commitRes.exceptionOrNull()
+            if (commitErr is CancellationException) throw commitErr
+            val msg = "Cloud fallback commit failed: ${commitErr?.message ?: "Unknown GitHub error"}"
+            current = current.copy(
+                messages = current.messages + AgentMessage(role = MessageRole.SYSTEM_EVENT, content = msg)
+            )
+            callbacks.onProjectUpdated(current)
+            callbacks.onPhaseChanged(AgentPhase.ERROR, msg)
+            return current
+        }
+
+        val (updatedProj, finalJob) = executeCloudRenderAndPoll(
+            project = current,
+            compositionId = current.compositionId,
+            gitHubConfig = gitHubConfig,
+            presetJobId = jobId,
+            topic = topic,
+            onProjectUpdated = { liveProj ->
+                current = liveProj
+                callbacks.onProjectUpdated(liveProj)
+            },
+            onStatus = { statusMsg ->
+                callbacks.onPhaseChanged(AgentPhase.RENDERING_CLOUD, statusMsg)
+            }
+        )
+        current = updatedProj
+
+        return if (finalJob.status == CloudRunStatus.COMPLETED_SUCCESS) {
+            val summary = finalJob.report?.let { r ->
+                "Cloud Autonomous Render complete! Rendered ${r.outputFile} (${r.width}x${r.height}, ${String.format("%.1f", r.durationSec)}s, ${r.fileSizeBytes / 1024} KB, ${r.framesExtracted} QA keyframes)."
+            } ?: "Cloud Autonomous Render completed and downloaded to Studio."
+            current = current.copy(
+                messages = current.messages + AgentMessage(role = MessageRole.ASSISTANT, content = summary)
+            )
+            callbacks.onProjectUpdated(current)
+            callbacks.onPhaseChanged(AgentPhase.COMPLETED, "Cloud Autonomous Render finished! forge_final.mp4 loaded.")
+            current
+        } else {
+            val diag = finalJob.diagnosticsMessage ?: "Cloud pipeline ended with status ${finalJob.status}."
+            val failMsg = AgentMessage(
+                role = MessageRole.SYSTEM_EVENT,
+                content = "Cloud Autonomous Render failed: $diag"
+            )
+            current = current.copy(messages = current.messages + failMsg)
+            callbacks.onProjectUpdated(current)
+            callbacks.onPhaseChanged(AgentPhase.ERROR, diag)
+            current
+        }
+    }
+
     private data class ToolExecOutput(
         val updatedProject: ForgeProject,
         val toolOutputForLlm: String,
@@ -343,7 +469,7 @@ class VideoAgentOrchestrator(
         toolCall: LlmToolCall,
         gitHubConfig: GitHubConfig,
         hasCommittedInRun: Boolean = false,
-        cloudBundleSyncProvider: ((ForgeProject, String) -> Pair<Map<String, String>, Map<String, String>>?)? = null,
+        cloudBundleSyncProvider: ((ForgeProject, String, Boolean) -> Pair<Map<String, String>, Map<String, String>>?)? = null,
         onCommitted: () -> Unit = {},
         onLiveProjectUpdate: (ForgeProject) -> Unit,
         onStatusUpdate: (String) -> Unit
@@ -574,7 +700,7 @@ class VideoAgentOrchestrator(
                 }
                 val msg = args.str("commitMessage") ?: "forge: autonomous video update"
                 val runJobId = "fg_${System.currentTimeMillis().toString().takeLast(7)}_${UUID.randomUUID().toString().take(4)}"
-                val bundle = cloudBundleSyncProvider?.invoke(project, runJobId)
+                val bundle = cloudBundleSyncProvider?.invoke(project, runJobId, true)
                 val commitRes = if (bundle != null) {
                     gitHubClient.commitCloudBundleAtomically(
                         config = gitHubConfig,
@@ -616,7 +742,7 @@ class VideoAgentOrchestrator(
                 }
                 val jobId = "fg_${System.currentTimeMillis().toString().takeLast(7)}_${UUID.randomUUID().toString().take(4)}"
                 if (!hasCommittedInRun && cloudBundleSyncProvider != null) {
-                    val bundle = cloudBundleSyncProvider.invoke(project, jobId)
+                    val bundle = cloudBundleSyncProvider.invoke(project, jobId, true)
                     if (bundle != null) {
                         val autoCommitRes = gitHubClient.commitCloudBundleAtomically(
                             config = gitHubConfig,
@@ -983,5 +1109,20 @@ Workflow rules:
     companion object {
         private const val MAX_TURNS = 14
         private val CLOUD_TOOLS = setOf("commit_workspace_to_github", "trigger_cloud_render")
+
+        fun isNetworkOrDnsFailure(throwable: Throwable?): Boolean {
+            var current = throwable
+            var depth = 0
+            while (current != null && depth < 12) {
+                if (current is UnknownHostException || current is IOException) {
+                    return true
+                }
+                current = current.cause
+                depth++
+            }
+            val msg = throwable?.message.orEmpty()
+            return msg.contains("UnknownHostException", ignoreCase = true) ||
+                msg.contains("Unable to resolve host", ignoreCase = true)
+        }
     }
 }

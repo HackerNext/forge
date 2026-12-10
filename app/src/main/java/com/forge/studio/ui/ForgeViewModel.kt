@@ -44,6 +44,7 @@ import com.forge.studio.domain.model.SkillFileEntry
 import com.forge.studio.domain.model.StarterTemplate
 import com.forge.studio.domain.model.VideoAspectRatio
 import com.forge.studio.domain.model.WorkspaceFile
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -474,60 +475,73 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
         val directorContextNote = "[Armed Skills: $armedSkillsSummary | BrandKit: ${state.activeBrandKit.name} (${state.activeBrandKit.primaryHex}/${state.activeBrandKit.accentHex}) | Mode: ${state.activeProject.directorMode.label} | Voice: ${state.activeProject.voiceId}]"
 
         activeAgentJob = viewModelScope.launch {
-            _uiState.update {
-                it.copy(
-                    agentPhase = AgentPhase.THINKING,
-                    agentStatusMessage = "Running Director Agent..."
-                )
-            }
+            var fallbackTriggered = false
+            try {
+                _uiState.update {
+                    it.copy(
+                        agentPhase = AgentPhase.THINKING,
+                        agentStatusMessage = "Running Director Agent..."
+                    )
+                }
 
-            val aiConfigResolved = resolveAgentAiConfig(state.aiConfig, state.engineSettings)
-            val gh = state.engineSettings.toGitHubConfig()
+                val aiConfigResolved = resolveAgentAiConfig(state.aiConfig, state.engineSettings)
+                val gh = state.engineSettings.toGitHubConfig()
 
-            val finalProject = orchestrator.runAutonomousPipeline(
-                initialProject = state.activeProject,
-                userPrompt = trimmed,
-                aiConfig = aiConfigResolved,
-                gitHubConfig = gh,
-                directorContextNote = directorContextNote,
-                cloudBundleSyncProvider = { liveProj, jobId ->
-                    runCatching {
-                        CloudEngineTemplates.buildFullCloudSyncBundle(
-                            context = getApplication(),
-                            workspaceDir = gh.workspaceDir,
-                            enabledSkills = _uiState.value.skills,
-                            brandKit = _uiState.value.activeBrandKit,
+                val finalProject = orchestrator.runAutonomousPipeline(
+                    initialProject = state.activeProject,
+                    userPrompt = trimmed,
+                    aiConfig = aiConfigResolved,
+                    gitHubConfig = gh,
+                    directorContextNote = directorContextNote,
+                    cloudBundleSyncProvider = { liveProj, jobId, preserveCustomTsx ->
+                        buildCloudSyncBundleResult(
+                            project = liveProj,
+                            gh = gh,
                             jobId = jobId,
-                            directorMode = liveProj.directorMode,
                             topic = liveProj.lastPrompt.ifBlank { trimmed },
-                            title = liveProj.name,
-                            aspectRatioLabel = liveProj.aspectRatio.label,
-                            width = liveProj.aspectRatio.width,
-                            height = liveProj.aspectRatio.height,
-                            fps = liveProj.fps,
-                            durationSec = liveProj.durationSec,
-                            voiceId = liveProj.voiceId,
-                            ffmpegPipeline = liveProj.ffmpegPipeline,
-                            workspaceFiles = liveProj.files,
-                            preserveCustomTsx = true
-                        )
-                    }.getOrNull()
-                },
-                callbacks = AgentRunCallbacks(
-                    onProjectUpdated = { proj -> saveAndUpdateProject(proj) },
-                    onPhaseChanged = { phase, status ->
-                        _uiState.update { it.copy(agentPhase = phase, agentStatusMessage = status) }
-                    }
+                            preserveCustomTsx = preserveCustomTsx
+                        ).getOrNull()
+                    },
+                    callbacks = AgentRunCallbacks(
+                        onProjectUpdated = { proj -> saveAndUpdateProject(proj) },
+                        onPhaseChanged = { phase, status ->
+                            _uiState.update { it.copy(agentPhase = phase, agentStatusMessage = status) }
+                        },
+                        onNetworkFallbackToCloud = { fallbackPrompt ->
+                            fallbackTriggered = true
+                            _uiState.update {
+                                it.copy(
+                                    isDispatchingRender = true,
+                                    activeTab = ForgeTab.MONITOR,
+                                    snackbarMessage = "Local Gemini network/DNS failed — dispatched \"${fallbackPrompt.take(48)}\" directly to Cloud Engine!"
+                                )
+                            }
+                        }
+                    )
                 )
-            )
-            saveAndUpdateProject(finalProject)
-            if (gh.isConfigured()) {
-                refreshRemoteRuns()
+                saveAndUpdateProject(finalProject)
+                if (fallbackTriggered) {
+                    val latestPhase = _uiState.value.agentPhase
+                    _uiState.update {
+                        it.copy(
+                            snackbarMessage = if (latestPhase == AgentPhase.COMPLETED) {
+                                "5-Stage Cloud Pipeline complete! forge_final.mp4 loaded."
+                            } else {
+                                "Cloud fallback failed: ${it.agentStatusMessage.take(100)}"
+                            }
+                        )
+                    }
+                }
+                if (gh.isConfigured()) {
+                    refreshRemoteRuns()
+                }
+            } finally {
+                _uiState.update { it.copy(isDispatchingRender = false) }
             }
         }
     }
 
-    fun launchFullCloudPipeline(topicInput: String, preserveWorkspace: Boolean = false) {
+    fun triggerCloudRender(topicInput: String = "", preserveWorkspace: Boolean = false) {
         val state = _uiState.value
         if (state.isDispatchingRender || activeAgentJob?.isActive == true) {
             showMessage("Wait for the current run to finish before launching Cloud Engine.")
@@ -559,70 +573,116 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
 
         val jobId = "fg_${System.currentTimeMillis().toString().takeLast(7)}_${UUID.randomUUID().toString().take(4)}"
 
-        viewModelScope.launch {
-            _uiState.update {
-                it.copy(
-                    isDispatchingRender = true,
-                    activeTab = ForgeTab.MONITOR,
-                    agentStatusMessage = "Syncing skills, Brand Kit & staging media to ${gh.repoSlug()}..."
-                )
-            }
-
-            val bundleResult = runCatching {
-                CloudEngineTemplates.buildFullCloudSyncBundle(
-                    context = getApplication(),
-                    workspaceDir = gh.workspaceDir,
-                    enabledSkills = state.skills,
-                    brandKit = state.activeBrandKit,
-                    jobId = jobId,
-                    directorMode = updatedProj.directorMode,
-                    topic = topic,
-                    title = updatedProj.name,
-                    aspectRatioLabel = updatedProj.aspectRatio.label,
-                    width = updatedProj.aspectRatio.width,
-                    height = updatedProj.aspectRatio.height,
-                    fps = updatedProj.fps,
-                    durationSec = updatedProj.durationSec,
-                    voiceId = updatedProj.voiceId,
-                    ffmpegPipeline = updatedProj.ffmpegPipeline,
-                    workspaceFiles = updatedProj.files,
-                    preserveCustomTsx = preserveWorkspace
-                )
-            }
-
-            if (bundleResult.isFailure) {
+        activeAgentJob = viewModelScope.launch {
+            try {
                 _uiState.update {
                     it.copy(
-                        isDispatchingRender = false,
-                        snackbarMessage = "Failed packaging cloud bundle: ${bundleResult.exceptionOrNull()?.message}"
+                        isDispatchingRender = true,
+                        activeTab = ForgeTab.MONITOR,
+                        agentPhase = AgentPhase.RENDERING_CLOUD,
+                        agentStatusMessage = "Syncing skills, Brand Kit & staging media to ${gh.repoSlug()}..."
                     )
                 }
-                return@launch
-            }
 
-            val (textFiles, base64Files) = bundleResult.getOrThrow()
-            val result = orchestrator.dispatchDirectorCloudBundle(
-                project = updatedProj,
-                gitHubConfig = gh,
-                textFiles = textFiles,
-                base64Files = base64Files,
-                jobId = jobId,
-                topic = topic,
-                onProjectUpdated = { updated -> saveAndUpdateProject(updated) },
-                onStatus = { status -> _uiState.update { it.copy(agentStatusMessage = status) } }
-            )
+                val bundleResult = buildCloudSyncBundleResult(
+                    project = updatedProj,
+                    gh = gh,
+                    jobId = jobId,
+                    topic = topic,
+                    preserveCustomTsx = preserveWorkspace
+                )
 
-            _uiState.update {
-                it.copy(
-                    isDispatchingRender = false,
-                    snackbarMessage = if (result.isSuccess) {
-                        "5-Stage Cloud Pipeline complete! forge_final.mp4 loaded."
-                    } else {
-                        "Cloud Pipeline failed: ${result.exceptionOrNull()?.message?.take(100)}"
+                if (bundleResult.isFailure) {
+                    val errMsg = "Failed packaging cloud bundle: ${bundleResult.exceptionOrNull()?.message}"
+                    _uiState.update {
+                        it.copy(
+                            agentPhase = AgentPhase.ERROR,
+                            agentStatusMessage = errMsg,
+                            snackbarMessage = errMsg
+                        )
+                    }
+                    return@launch
+                }
+
+                val (textFiles, base64Files) = bundleResult.getOrThrow()
+                val result = orchestrator.dispatchDirectorCloudBundle(
+                    project = updatedProj,
+                    gitHubConfig = gh,
+                    textFiles = textFiles,
+                    base64Files = base64Files,
+                    jobId = jobId,
+                    topic = topic,
+                    onProjectUpdated = { updated -> saveAndUpdateProject(updated) },
+                    onStatus = { status ->
+                        _uiState.update {
+                            it.copy(
+                                agentPhase = AgentPhase.RENDERING_CLOUD,
+                                agentStatusMessage = status
+                            )
+                        }
                     }
                 )
+
+                result.exceptionOrNull()?.let { err ->
+                    if (err is CancellationException) throw err
+                }
+
+                _uiState.update {
+                    if (result.isSuccess) {
+                        it.copy(
+                            agentPhase = AgentPhase.COMPLETED,
+                            agentStatusMessage = "5-Stage Cloud Pipeline complete! forge_final.mp4 loaded.",
+                            snackbarMessage = "5-Stage Cloud Pipeline complete! forge_final.mp4 loaded."
+                        )
+                    } else {
+                        val errMsg = result.exceptionOrNull()?.message?.take(100) ?: "Unknown cloud error"
+                        it.copy(
+                            agentPhase = AgentPhase.ERROR,
+                            agentStatusMessage = "Cloud Pipeline failed: $errMsg",
+                            snackbarMessage = "Cloud Pipeline failed: $errMsg"
+                        )
+                    }
+                }
+                refreshRemoteRuns()
+            } finally {
+                _uiState.update { it.copy(isDispatchingRender = false) }
             }
-            refreshRemoteRuns()
+        }
+    }
+
+    fun launchFullCloudPipeline(topicInput: String, preserveWorkspace: Boolean = false) {
+        triggerCloudRender(topicInput = topicInput, preserveWorkspace = preserveWorkspace)
+    }
+
+    private fun buildCloudSyncBundleResult(
+        project: ForgeProject,
+        gh: GitHubConfig,
+        jobId: String,
+        topic: String,
+        preserveCustomTsx: Boolean,
+        workspaceFiles: List<WorkspaceFile> = project.files
+    ): Result<Pair<Map<String, String>, Map<String, String>>> {
+        val state = _uiState.value
+        return runCatching {
+            CloudEngineTemplates.buildFullCloudSyncBundle(
+                context = getApplication(),
+                workspaceDir = gh.workspaceDir,
+                enabledSkills = state.skills,
+                brandKit = state.activeBrandKit,
+                jobId = jobId,
+                directorMode = project.directorMode,
+                topic = topic,
+                title = project.name,
+                aspectRatioLabel = project.aspectRatio.label,
+                width = project.aspectRatio.width,
+                height = project.aspectRatio.height,
+                fps = project.fps,
+                durationSec = project.durationSec,
+                voiceId = project.voiceId,
+                ffmpegPipeline = project.ffmpegPipeline,
+                workspaceFiles = workspaceFiles,
+                preserveCustomTsx = preserveCustomTsx
+            )
         }
     }
 
@@ -653,7 +713,11 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
         activeAgentJob = null
         orchestrator.resolvePendingApproval(false)
         _uiState.update {
-            it.copy(agentPhase = AgentPhase.IDLE, agentStatusMessage = "Cancelled by user")
+            it.copy(
+                agentPhase = AgentPhase.IDLE,
+                agentStatusMessage = "Cancelled by user",
+                isDispatchingRender = false
+            )
         }
     }
 
@@ -886,25 +950,14 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
 
     private suspend fun bootstrapAndSyncConfig(gh: GitHubConfig) {
         val state = _uiState.value
-        val bundleRes = runCatching {
-            CloudEngineTemplates.buildFullCloudSyncBundle(
-                context = getApplication(),
-                workspaceDir = gh.workspaceDir,
-                enabledSkills = state.skills,
-                brandKit = state.activeBrandKit,
-                jobId = "sync",
-                directorMode = state.activeProject.directorMode,
-                topic = state.activeProject.lastPrompt.ifBlank { state.activeProject.name },
-                title = state.activeProject.name,
-                aspectRatioLabel = state.activeProject.aspectRatio.label,
-                width = state.activeProject.aspectRatio.width,
-                height = state.activeProject.aspectRatio.height,
-                fps = state.activeProject.fps,
-                durationSec = state.activeProject.durationSec,
-                voiceId = state.activeProject.voiceId,
-                ffmpegPipeline = state.activeProject.ffmpegPipeline
-            )
-        }
+        val bundleRes = buildCloudSyncBundleResult(
+            project = state.activeProject,
+            gh = gh,
+            jobId = "sync",
+            topic = state.activeProject.lastPrompt.ifBlank { state.activeProject.name },
+            preserveCustomTsx = false,
+            workspaceFiles = emptyList()
+        )
         if (bundleRes.isFailure) {
             _uiState.update {
                 it.copy(

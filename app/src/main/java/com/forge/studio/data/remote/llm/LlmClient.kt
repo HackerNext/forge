@@ -1,5 +1,6 @@
 package com.forge.studio.data.remote.llm
 
+import com.forge.studio.data.remote.NetworkModule
 import com.forge.studio.domain.model.AiConfig
 import com.forge.studio.domain.model.LlmProvider
 import kotlinx.coroutines.Dispatchers
@@ -25,7 +26,6 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.util.UUID
-import java.util.concurrent.TimeUnit
 
 data class LlmToolCall(
     val id: String,
@@ -68,14 +68,10 @@ interface LlmClient {
     ): Result<LlmResponse>
 }
 
-class LlmClientFactory(
-    private val httpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(120, TimeUnit.SECONDS)
-        .writeTimeout(60, TimeUnit.SECONDS)
-        .build()
+open class LlmClientFactory(
+    private val httpClient: OkHttpClient = NetworkModule.llmHttpClient
 ) {
-    fun create(
+    open fun create(
         config: AiConfig,
         width: Int = 1080,
         height: Int = 1920,

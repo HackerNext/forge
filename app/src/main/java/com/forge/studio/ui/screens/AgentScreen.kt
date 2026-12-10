@@ -415,7 +415,7 @@ fun AgentScreen(
                                 if (promptText.isNotBlank()) {
                                     promptText = ""
                                 }
-                                viewModel.launchFullCloudPipeline(toLaunch)
+                                viewModel.triggerCloudRender(toLaunch)
                             },
                             enabled = !uiState.isDispatchingRender && !isRunning,
                             containerColor = ForgeColors.MoltenOrange,
@@ -542,68 +542,113 @@ fun AgentScreen(
             }
         }
 
-        // Bottom Frosted Prompt Composer
+        // Bottom Frosted Prompt Composer & One-Tap Cloud Director Bar
         Surface(
             color = ForgeColors.SurfaceGlass,
             border = BorderStroke(1.dp, ForgeColors.BorderGlass),
             modifier = Modifier.fillMaxWidth()
         ) {
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 14.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.Bottom,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                OutlinedTextField(
-                    value = promptText,
-                    onValueChange = { promptText = it },
-                    placeholder = {
-                        Text(
-                            text = if (project.lastPrompt.isNotBlank()) {
-                                "Follow-up edit or new topic (${project.lastPrompt})"
-                            } else if (project.directorMode == DirectorMode.AUTONOMOUS) {
-                                "Topic, hook idea, or style brief..."
-                            } else {
-                                "Describe cuts, punch-ins, captions & pacing..."
-                            },
-                            color = ForgeColors.TextMuted,
-                            fontSize = 13.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.Bottom,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    OutlinedTextField(
+                        value = promptText,
+                        onValueChange = { promptText = it },
+                        placeholder = {
+                            Text(
+                                text = if (project.lastPrompt.isNotBlank()) {
+                                    "Follow-up edit or new topic (${project.lastPrompt})"
+                                } else if (project.directorMode == DirectorMode.AUTONOMOUS) {
+                                    "Topic, hook idea, or style brief..."
+                                } else {
+                                    "Describe cuts, punch-ins, captions & pacing..."
+                                },
+                                color = ForgeColors.TextMuted,
+                                fontSize = 13.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
+                        maxLines = 4,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(18.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = ForgeColors.MoltenOrange,
+                            unfocusedBorderColor = ForgeColors.BorderSubtle,
+                            focusedContainerColor = ForgeColors.SurfaceClay,
+                            unfocusedContainerColor = ForgeColors.SurfaceClay,
+                            focusedTextColor = ForgeColors.TextPrimary,
+                            unfocusedTextColor = ForgeColors.TextPrimary
                         )
-                    },
-                    maxLines = 4,
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(18.dp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = ForgeColors.MoltenOrange,
-                        unfocusedBorderColor = ForgeColors.BorderSubtle,
-                        focusedContainerColor = ForgeColors.SurfaceClay,
-                        unfocusedContainerColor = ForgeColors.SurfaceClay,
-                        focusedTextColor = ForgeColors.TextPrimary,
-                        unfocusedTextColor = ForgeColors.TextPrimary
                     )
-                )
+
+                    ElasticClayButton(
+                        onClick = {
+                            if (isRunning) {
+                                viewModel.cancelAgentRun()
+                            } else if (!uiState.isDispatchingRender && promptText.isNotBlank()) {
+                                val toRun = promptText
+                                promptText = ""
+                                viewModel.submitAgentPrompt(toRun)
+                            }
+                        },
+                        enabled = isRunning || (!uiState.isDispatchingRender && promptText.isNotBlank()),
+                        containerColor = if (isRunning) ForgeColors.RoseError else ForgeColors.ElectricCyan,
+                        contentPadding = PaddingValues(0.dp),
+                        modifier = Modifier.size(52.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (isRunning) Icons.Rounded.Stop else Icons.Rounded.Send,
+                            contentDescription = if (isRunning) "Stop" else "Run AI Director"
+                        )
+                    }
+                }
 
                 ElasticClayButton(
                     onClick = {
-                        if (isRunning) {
-                            viewModel.cancelAgentRun()
-                        } else if (!uiState.isDispatchingRender && promptText.isNotBlank()) {
-                            val toRun = promptText
+                        val toLaunch = promptText
+                        if (promptText.isNotBlank()) {
                             promptText = ""
-                            viewModel.submitAgentPrompt(toRun)
                         }
+                        viewModel.triggerCloudRender(toLaunch)
                     },
-                    enabled = isRunning || (!uiState.isDispatchingRender && promptText.isNotBlank()),
-                    containerColor = if (isRunning) ForgeColors.RoseError else ForgeColors.ElectricCyan,
-                    contentPadding = PaddingValues(0.dp),
-                    modifier = Modifier.size(52.dp)
+                    enabled = !uiState.isDispatchingRender && !isRunning,
+                    containerColor = ForgeColors.MoltenOrange,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Icon(
-                        imageVector = if (isRunning) Icons.Rounded.Stop else Icons.Rounded.Send,
-                        contentDescription = if (isRunning) "Stop" else "Run AI Director"
+                    if (uiState.isDispatchingRender) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = Color.Black
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.RocketLaunch,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = if (uiState.isDispatchingRender) {
+                            "Dispatching Cloud Render..."
+                        } else {
+                            "Cloud Autonomous Render"
+                        },
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }

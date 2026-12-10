@@ -1,5 +1,6 @@
 package com.forge.studio.data.remote.github
 
+import com.forge.studio.data.remote.NetworkModule
 import com.forge.studio.data.templates.BuiltInSkills
 import com.forge.studio.domain.model.AgentSkillPack
 import com.forge.studio.domain.model.CloudJobStep
@@ -19,14 +20,50 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
-import retrofit2.Retrofit
-import retrofit2.converter.kotlinx.serialization.asConverterFactory
 import java.io.File
 import java.util.Base64
-import java.util.concurrent.TimeUnit
 import java.util.zip.ZipInputStream
 
-class GitHubActionsClient {
+interface CloudGitHubClient {
+    suspend fun commitCloudBundleAtomically(
+        config: GitHubConfig,
+        textFiles: Map<String, String>,
+        base64Files: Map<String, String>,
+        attachments: List<MediaAttachment>,
+        commitMessage: String
+    ): Result<String>
+
+    suspend fun commitWorkspaceAtomically(
+        config: GitHubConfig,
+        workspaceFiles: List<WorkspaceFile>,
+        attachments: List<MediaAttachment>,
+        commitMessage: String
+    ): Result<String>
+
+    suspend fun triggerWorkflowDispatch(
+        config: GitHubConfig,
+        inputs: Map<String, String>
+    ): Result<Unit>
+
+    suspend fun listWorkflowRuns(config: GitHubConfig, perPage: Int = 12): Result<List<GitHubWorkflowRun>>
+
+    suspend fun getRunJobs(config: GitHubConfig, runId: Long): Result<List<CloudJobStep>>
+
+    suspend fun downloadRunArtifact(
+        config: GitHubConfig,
+        runId: Long,
+        jobId: String,
+        destDir: File
+    ): Result<ExtractedArtifactResult>
+
+    suspend fun getRunPrimaryJobLogs(config: GitHubConfig, runId: Long): Result<String>
+}
+
+class GitHubActionsClient(
+    private val apiClient: OkHttpClient = NetworkModule.gitHubApiClient,
+    private val downloadClient: OkHttpClient = NetworkModule.downloadHttpClient,
+    private val retrofitService: GitHubRetrofitService = NetworkModule.createGitHubRetrofitService(apiClient)
+) : CloudGitHubClient {
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -35,35 +72,9 @@ class GitHubActionsClient {
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
-    private val apiClient = OkHttpClient.Builder()
-        .connectTimeout(25, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
-        .writeTimeout(60, TimeUnit.SECONDS)
-        .addInterceptor { chain ->
-            val req = chain.request().newBuilder()
-                .header("Accept", "application/vnd.github+json")
-                .header("X-GitHub-Api-Version", "2022-11-28")
-                .header("User-Agent", "ForgeStudio-Android/2.0")
-                .build()
-            chain.proceed(req)
-        }
-        .build()
-
-    private val retrofitService: GitHubRetrofitService = Retrofit.Builder()
-        .baseUrl("$API_BASE/")
-        .client(apiClient)
-        .addConverterFactory(json.asConverterFactory(jsonMediaType))
-        .build()
-        .create(GitHubRetrofitService::class.java)
-
     private val noRedirectClient = apiClient.newBuilder()
         .followRedirects(false)
         .followSslRedirects(false)
-        .build()
-
-    private val downloadClient = OkHttpClient.Builder()
-        .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(180, TimeUnit.SECONDS)
         .build()
 
     suspend fun verifyRepository(config: GitHubConfig): Result<RepoVerificationResult> = withContext(Dispatchers.IO) {
@@ -230,7 +241,7 @@ class GitHubActionsClient {
             lower.endsWith(".py")
     }
 
-    suspend fun commitCloudBundleAtomically(
+    override suspend fun commitCloudBundleAtomically(
         config: GitHubConfig,
         textFiles: Map<String, String>,
         base64Files: Map<String, String>,
@@ -255,7 +266,7 @@ class GitHubActionsClient {
         )
     }
 
-    suspend fun commitWorkspaceAtomically(
+    override suspend fun commitWorkspaceAtomically(
         config: GitHubConfig,
         workspaceFiles: List<WorkspaceFile>,
         attachments: List<MediaAttachment>,
@@ -478,7 +489,7 @@ class GitHubActionsClient {
         error("Cannot initialize empty repository with no files.")
     }
 
-    suspend fun triggerWorkflowDispatch(
+    override suspend fun triggerWorkflowDispatch(
         config: GitHubConfig,
         inputs: Map<String, String>
     ): Result<Unit> = withContext(Dispatchers.IO) {
@@ -529,7 +540,7 @@ class GitHubActionsClient {
         }
     }
 
-    suspend fun listWorkflowRuns(config: GitHubConfig, perPage: Int = 12): Result<List<GitHubWorkflowRun>> =
+    override suspend fun listWorkflowRuns(config: GitHubConfig, perPage: Int): Result<List<GitHubWorkflowRun>> =
         withContext(Dispatchers.IO) {
             runCatching {
                 require(config.isConfigured()) { "GitHub configuration incomplete." }
@@ -540,7 +551,7 @@ class GitHubActionsClient {
             }
         }
 
-    suspend fun getRunJobs(config: GitHubConfig, runId: Long): Result<List<CloudJobStep>> =
+    override suspend fun getRunJobs(config: GitHubConfig, runId: Long): Result<List<CloudJobStep>> =
         withContext(Dispatchers.IO) {
             runCatching {
                 val trimmedConfig = normalizeConfig(config)
@@ -559,7 +570,7 @@ class GitHubActionsClient {
             }
         }
 
-    suspend fun getRunPrimaryJobLogs(config: GitHubConfig, runId: Long): Result<String> =
+    override suspend fun getRunPrimaryJobLogs(config: GitHubConfig, runId: Long): Result<String> =
         withContext(Dispatchers.IO) {
             runCatching {
                 val trimmedConfig = normalizeConfig(config)
@@ -584,7 +595,7 @@ class GitHubActionsClient {
             }
         }
 
-    suspend fun downloadRunArtifact(
+    override suspend fun downloadRunArtifact(
         config: GitHubConfig,
         runId: Long,
         jobId: String,
@@ -804,7 +815,7 @@ class GitHubActionsClient {
     }
 
     companion object {
-        private const val API_BASE = "https://api.github.com"
+        private const val API_BASE = NetworkModule.GITHUB_API_BASE
         private const val MAX_ATTACHMENT_BYTES = 24L * 1024L * 1024L
 
         fun mapRunStatus(status: String, conclusion: String?): CloudRunStatus {
