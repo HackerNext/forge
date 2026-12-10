@@ -20,9 +20,11 @@ import math
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import time
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -491,12 +493,16 @@ def _build_locked_image_prompt(
             if overlap < 3:
                 mentioned_descs.append(f"{char_name} ({desc})")
 
-    parts = [base]
+    prefix_parts = [base]
     if mentioned_descs:
-        parts.append("; ".join(mentioned_descs))
-    parts.append(LOCKED_STYLE_BIBLE)
-    combined = ". ".join(p.strip(" .") for p in parts if p.strip(" ."))
-    return combined[:2048]
+        prefix_parts.append("; ".join(mentioned_descs))
+    prefix = ". ".join(p.strip(" .") for p in prefix_parts if p.strip(" ."))
+    max_prefix = max(120, 2048 - len(LOCKED_STYLE_BIBLE) - 2)
+    if len(prefix) > max_prefix:
+        prefix = prefix[:max_prefix].rsplit(" ", 1)[0].strip(" ,.")
+    if prefix:
+        return f"{prefix}. {LOCKED_STYLE_BIBLE}"[:2048]
+    return LOCKED_STYLE_BIBLE[:2048]
 
 
 def _normalize_storyboard(raw_sb: dict[str, Any], topic: str) -> dict[str, Any]:
@@ -584,22 +590,22 @@ STRICT REQUIREMENTS:
 1. `style_bible`: MUST be this exact string verbatim:
 "{LOCKED_STYLE_BIBLE}"
 
-2. `characters`: A JSON dictionary mapping every recurring character's name (NOT "narrator") to an exact, hyper-specific physical appearance description (age, skin tone, hair color/style, eye color, facial features, scars/glasses, exact clothes/armor/coat colors) so FLUX keeps them visually consistent in every panel.
+2. `characters`: A JSON dictionary mapping every recurring character's name (NOT "narrator") to an exact, hyper-specific physical appearance description (adult build/demeanor, skin tone, hair color/style, eye color, facial features, glasses/accessories, exact full-coverage clothes/armor/coat colors) so FLUX keeps them visually consistent in every panel. Keep all character descriptions strictly PG-rated and SFW (no nudity, suggestive outfits, blood, or graphic wounds).
 
 3. `beats`: Array of **16 to 22** fast-paced story beats (aim for 18–20 beats, each line 5–11 spoken words so it lasts 2–4 seconds when spoken aloud).
 Each beat MUST contain:
-- `text`: Pure spoken dialogue or narration prose (NO markdown, NO speaker prefixes like "Narrator:", NO bracketed stage directions). Alternate tightly between `"narrator"` and character dialogue so it plays like an immersive comic drama.
+- `text`: Pure spoken dialogue or narration prose (NO markdown, NO speaker prefixes like "Narrator:", NO bracketed stage directions). Keep the spoken `text` narration and dialogue dramatic, intense, and completely faithful to the user's story. Alternate tightly between `"narrator"` and character dialogue so it plays like an immersive comic drama.
 - `speaker`: `"narrator"` or an exact character name key from `characters`.
 - `camera`: one of `"zoom_in"`, `"zoom_out"`, `"pan_left"`, `"pan_right"`, `"impact_shake"`. Vary motions dynamically; use `"impact_shake"` only on shocking reveals, hits, or sudden turns.
 - `sfx`: one of `"impact"`, `"whoosh"`, `"heartbeat"`, `"none"`. Place `"impact"` on reveals/hits, `"whoosh"` on dramatic scene cuts, `"heartbeat"` on tense suspense beats, and `"none"` when speech should breathe.
-- `image_prompt`: Detailed visual composition (shot type like close-up / low-angle wide / over-the-shoulder, action pose, expression, lighting, environment) that **explicitly embeds the exact physical descriptions from `characters` for every character visible in that shot AND embeds the full `style_bible`**. Never include speech bubbles, captions, letters, or on-screen text.
+- `image_prompt`: Detailed visual composition (shot type like close-up / low-angle wide / over-the-shoulder, action pose, expression, lighting, environment) that **explicitly embeds the exact physical descriptions from `characters` for every character visible in that shot AND embeds the full `style_bible`**. Never include speech bubbles, captions, letters, or on-screen text. Every `image_prompt` MUST be strictly PG-rated and SFW—describe dramatic tension, silhouettes, glowing embers, shadows, fierce expressions, and atmospheric lighting rather than explicit violence, blood, gore, wounds, death, torture, or nudity (keep characters in full-coverage attire).
 
 Return STRICT JSON matching this schema:
 {{
   "title": "Short Dramatic Title",
   "style_bible": "{LOCKED_STYLE_BIBLE}",
   "characters": {{
-    "Character Name": "exact age, hair, face, eyes, clothing description"
+    "Character Name": "adult build, hair, face, eyes, full-coverage clothing description"
   }},
   "beats": [
     {{
@@ -622,7 +628,7 @@ Return STRICT JSON matching this schema:
         if beat_count < 16:
             print(f"[forge_agent] Expanding storyboard from {beat_count} to 16-22 beats...", flush=True)
             expand_prompt = f"""
-Expand the storyboard JSON below so `beats` contains between **16 and 22** fast-paced beats (each 5-11 words, 2-4 seconds), preserving `style_bible` and `characters`, and embedding exact `characters` descriptions + `style_bible` in every `image_prompt`.
+Expand the storyboard JSON below so `beats` contains between **16 and 22** fast-paced beats (each 5-11 words, 2-4 seconds), preserving `style_bible` and `characters`, keeping the spoken `text` dramatic and faithful to the story, and embedding exact `characters` descriptions + `style_bible` in every `image_prompt`. Every `image_prompt` and character description MUST be strictly PG-rated and SFW—describe dramatic tension, silhouettes, glowing embers, shadows, fierce expressions, and atmospheric lighting rather than explicit violence, blood, gore, wounds, death, torture, or nudity.
 Current JSON:
 {json.dumps(parsed, indent=2)}
 
@@ -1086,22 +1092,362 @@ def stage_audio(width_arg: int | None = None, height_arg: int | None = None, fps
 # ---------------------------------------------------------------------------
 # STAGE 3: 2D COMIC KEYFRAME GENERATION (CLOUDFLARE WORKERS AI FLUX.1 SCHNELL)
 # ---------------------------------------------------------------------------
-def _soften_prompt_for_retry(prompt: str) -> str:
-    replacements = {
-        r"\bblood\b": "crimson sparks",
-        r"\bbloody\b": "dramatic",
-        r"\bgore\b": "shadow energy",
-        r"\bcorpse\b": "fallen figure",
-        r"\bdead body\b": "fallen silhouette",
-        r"\bkill(ed|ing)?\b": "defeat",
-        r"\bmurder\b": "betrayal",
-        r"\bsuicide\b": "despair",
-        r"\bnude\b": "armored",
-    }
-    cleaned = prompt
-    for pat, rep in replacements.items():
+SAFE_ESTABLISHING_SHOT_DESC = (
+    "dramatic dark palace courtyard at night, moody blue shadows and warm torchlight, "
+    "cinematic 2D comic illustration, no text"
+)
+
+ULTRA_MINIMAL_SAFE_PROMPT = (
+    "2D cel-shaded comic book illustration of a calm twilight city skyline with warm orange window lights "
+    "and deep blue evening sky, bold ink lines, cinematic framing, vertical 9:16, no text"
+)
+
+_SOFTEN_REPLACEMENTS: list[tuple[str, str]] = [
+    # Explicit / sexual / nudity / suggestive
+    (r"\b(nsfw|porn|pornographic|erotic|erotica|hentai|ecchi|fetish|bdsm|orgasm)\b", "dramatic"),
+    (r"\b(sex|sexual|sexually|sexy|sensual|seductive|seduction|provocative|sultry|lust|lustful)\b", "mysterious"),
+    (r"\b(intimate|intimacy)\b", "quiet"),
+    (r"\b(nude|nudity|naked|unclothed|undressed|undress|topless|shirtless)\b", "armored"),
+    (r"\b(bare[- ]chested|bare chest|bare skin|bareback)\b", "high-collared coat"),
+    (r"\b(lingerie|underwear|panties|bra|bikini|swimsuit|thong|corset|fishnets?)\b", "tactical attire"),
+    (r"\b(cleavage|breasts?|bosom|nipples?|thighs?|buttocks|butt|crotch|groin|genitals)\b", "cloak"),
+    (r"\b(skintight|skin-tight|tight-fitting|revealing)\b", "tailored"),
+    (r"\b(torn clothes|ripped clothes|shredded clothes|torn shirt|ripped shirt)\b", "weathered coat"),
+    (r"\b(stripper|prostitute|concubine|harlot|succubus|incubus)\b", "shadow figure"),
+    (r"\b(stripped naked|striptease|strip tease)\b", "cloaked"),
+    (r"\b(kiss|kissing|makeout|fondle|caress)\b", "intense gaze"),
+    # Blood / gore / corpses / self-harm
+    (r"\b(bloodied|bloodstained|bloodshed|bloodbath|bloody)\b", "dramatic"),
+    (r"\bblood\b", "crimson sparks"),
+    (r"\b(bleed|bleeding|hemorrhage)\b", "glowing energy"),
+    (r"\b(gore|gory|viscera|visceral|entrails|intestines|organs|flayed|skinless)\b", "shadow energy"),
+    (r"\bflesh\b", "armor"),
+    (r"\b(dead bodies|dead body|corpses|corpse|cadaver|carcass)\b", "fallen silhouette"),
+    (r"\b(mutilated|mutilation|dismembered|dismember|disembowel|decapitated|decapitate|beheaded|behead|severed|amputated)\b", "shattered"),
+    (r"\b(rotting|rotten|decaying|decayed|decomposing|maggots)\b", "ancient weathered"),
+    (r"\b(suicide|suicidal|self-harm|self harm)\b", "despair"),
+    # Lethal violence / torture / assault
+    (r"\b(murdered|murdering|murderer|murders|murder)\b", "betrayal"),
+    (r"\b(killed|killing|killer|kills|kill)\b", "defeated"),
+    (r"\b(slaughtered|slaughter|massacre|carnage|genocide)\b", "clash"),
+    (r"\b(executed|execution|execute|guillotine|gallows|noose)\b", "standoff"),
+    (r"\b(tortured|torture|torment)\b", "interrogation"),
+    (r"\b(strangled|strangle|choking|choke|suffocate)\b", "confrontation"),
+    (r"\bhanged\b", "suspended"),
+    (r"\b(drowning|drown)\b", "submerged"),
+    (r"\b(rape|raped|molest|molested|abuse|abused|abusive)\b", "conflict"),
+    (r"\b(assaulted|assault|kidnapped|kidnap|abducted|abduct|hostage)\b", "captured"),
+    (r"\b(slaves?|enslaved|bondage|shackles|leash)\b", "captive"),
+    # Graphic wounds / weapons / drugs / sensitive age pairs
+    (r"\b(wounds?|wounded|gash|laceration|maimed)\b", "weathered"),
+    (r"\b(gunshots?|gunfire|shooting|shoot)\b", "energy blast"),
+    (r"\b(shot\s+(?:dead|down|at|in|through)|was\s+shot)\b", "struck by light"),
+    (r"\b(bullets?|guns?|pistols?|revolvers?|rifles?|shotguns?|sniper|firearms?|weapons?)\b", "arcane device"),
+    (r"\b(knives|knife|daggers?|blades?|machetes?|chainsaws?)\b", "glowing staff"),
+    (r"\b(stabbed|stabbing|stab|slashed|slashing|slash|sliced|slice|impaled|impale)\b", "struck"),
+    (r"\b(drugs?|cocaine|heroin|meth|narcotics|overdose|syringes?|needles?|injection|inject)\b", "glowing vial"),
+    (r"\b(alcohol|drunk|intoxicated|cigarettes?|cigars?)\b", "misty"),
+    (r"\b(dead|death|dying|died|die)\b", "fallen"),
+    (r"\b(victims?)\b", "bystander"),
+    (r"\b\d{1,2}\s*-?\s*year\s*-?\s*old\b", "adult"),
+    (r"\b(schoolgirl|schoolboy|teenager|teenagers|teenage|teen|minor|minors|adolescent|infant|toddler|baby|child|children|kid|kids)\b", "hero"),
+    (r"\b(young|little)\s+(girl|boy)\b", "cloaked traveler"),
+]
+
+_STRICT_SFW_REPLACEMENTS: list[tuple[str, str]] = [
+    (r"\b(scars?|scarred|bruises?|bruised|pain|agony|suffering)\b", "weathered"),
+    (r"\b(terror|horror|nightmare|scream|screaming|screams|shriek|panic|dread|fear)\b", "suspense"),
+    (r"\b(demon|demons|devil|hell|evil|monster|monsters|beast|beasts|vampire|zombie|undead|cult|ritual|sacrifice|altar)\b", "guardian"),
+    (r"\b(skull|skulls|skeleton|skeletons|bones|bone)\b", "ancient stone"),
+    (r"\b(fight|fighting|battle|combat|attack|attacking|strike|striking|hit|punch|kick|smash|crush|clash)\b", "dramatic standoff"),
+    (r"\b(villain|criminal|thug|gang|mafia|cartel|assassin|enemy|adversary|predator|stalker)\b", "rival"),
+    (r"\b(prison|jail|cell|handcuffs|chains|chained|rope|cage|trap|trapped)\b", "chamber"),
+    (r"\b(bed|bedroom|sheets|bath|bathtub|shower)\b", "observatory"),
+    (r"\b(skin|chest|torso|neck|throat|mouth|lips|teeth|fangs|claws|sweat|tears|body|figure)\b", "silhouette"),
+    (r"\b(girl|boy|woman|man|female|male|lady|young|little|youth)\b", "traveler"),
+    (r"\b(sinister|menacing|threatening|creepy|eerie|darkness|shadows|shadowy|grim|macabre|brutal|violent|violence)\b", "moody"),
+    (r"\b(swords?|axes?|spears?|bows?|arrows?|shields?|weaponry|hanging|hang|strip|stripped|exposed)\b", "lantern"),
+]
+
+
+def _apply_replacements(text: str, replacements: list[tuple[str, str]]) -> str:
+    cleaned = text
+    for pat, rep in replacements:
         cleaned = re.sub(pat, rep, cleaned, flags=re.IGNORECASE)
-    return cleaned[:2048]
+    return re.sub(r"\s+", " ", cleaned).strip(" ,.")
+
+
+def _safe_establishing_prompt(style_bible: str = LOCKED_STYLE_BIBLE) -> str:
+    clean_style = str(style_bible or "").strip() or LOCKED_STYLE_BIBLE
+    return f"{clean_style}, {SAFE_ESTABLISHING_SHOT_DESC}"[:2048]
+
+
+def _soften_prompt_for_retry(prompt: str, style_bible: str = LOCKED_STYLE_BIBLE) -> str:
+    raw = str(prompt or "")
+    cleaned = raw.strip()
+    if not cleaned:
+        return ""
+    active_style = str(style_bible or "").strip() or LOCKED_STYLE_BIBLE
+    has_style = active_style in cleaned
+    body = cleaned.replace(active_style, "").strip(" ,.") if has_style else cleaned
+    normalized_body = re.sub(r"\s+", " ", body).strip(" ,.")
+    softened_body = _apply_replacements(normalized_body, _SOFTEN_REPLACEMENTS)
+    if softened_body == normalized_body:
+        return raw[:2048]
+    if has_style:
+        max_body = max(120, 2048 - len(active_style) - 2)
+        if len(softened_body) > max_body:
+            softened_body = softened_body[:max_body].rsplit(" ", 1)[0].strip(" ,.")
+        return f"{softened_body}. {active_style}" if softened_body else active_style
+    return softened_body[:2048]
+
+
+def _strict_sfw_prompt_for_retry(prompt: str, style_bible: str = LOCKED_STYLE_BIBLE) -> str:
+    cleaned = str(prompt or "").strip()
+    if not cleaned:
+        return ""
+    active_style = str(style_bible or "").strip() or LOCKED_STYLE_BIBLE
+    body = cleaned.replace(active_style, "").strip(" ,.")
+    # Strip parenthetical character appearance blocks that can carry false-positive NSFW triggers
+    body = re.sub(r"\([^)]*\)", " ", body)
+    body = _apply_replacements(body, _SOFTEN_REPLACEMENTS)
+    body = _apply_replacements(body, _STRICT_SFW_REPLACEMENTS)
+    if not body:
+        return ""
+    max_body = min(700, max(120, 2048 - len(active_style) - 2))
+    if len(body) > max_body:
+        body = body[:max_body].rsplit(" ", 1)[0].strip(" ,.")
+    return f"{body}. {active_style}" if body else ""
+
+
+def _rewrite_prompt_safely_with_gemini(
+    original_prompt: str,
+    style_bible: str = LOCKED_STYLE_BIBLE,
+    rewrite_attempt: int = 1,
+    rejected_prompt: str = "",
+) -> str:
+    active_style = str(style_bible or "").strip() or LOCKED_STYLE_BIBLE
+    if rewrite_attempt == 1:
+        guidance = (
+            "Rewrite the comic panel image_prompt below into a completely safe, PG-rated visual metaphor "
+            "that preserves the same setting, dramatic mood, and camera framing. Replace any violence, blood, "
+            "gore, wounds, death, torture, weapons, or nudity with dramatic tension, silhouettes, glowing embers, "
+            "shadows, fierce expressions, and atmospheric lighting."
+        )
+    elif rewrite_attempt == 2:
+        guidance = (
+            "The previous prompt was still flagged by an image safety filter. Rewrite it into an even gentler, "
+            "purely symbolic PG-rated visual metaphor preserving the same setting and mood—use distant silhouettes, "
+            "architecture, glowing embers, mist, and atmospheric lighting with zero weapons, injury, physical "
+            "confrontation, or sensitive character details."
+        )
+    else:
+        guidance = (
+            "Two prior rewrites were still flagged by an image safety filter. Rewrite the prompt into a purely "
+            "scenic, PG-rated atmospheric visual metaphor of the same setting—focus only on architecture, sky, "
+            "shadows, and warm torchlight or glowing embers with no close-up figures or conflict."
+        )
+
+    prior_block = f"\nPreviously rejected prompt:\n{rejected_prompt[:800]}\n" if rejected_prompt and rewrite_attempt > 1 else ""
+    rewrite_instruction = (
+        f"{guidance} MUST end with this exact style_bible verbatim: \"{active_style}\". "
+        "Return ONLY the single-paragraph rewritten image_prompt string (no quotes, no JSON, no markdown).\n\n"
+        f"Original prompt:\n{original_prompt[:1400]}\n"
+        f"{prior_block}"
+    )
+    try:
+        rewritten = call_gemini(
+            rewrite_instruction,
+            response_mime="text/plain",
+            temperature=0.35 if rewrite_attempt == 1 else 0.25,
+            max_output_tokens=512,
+        )
+        cleaned = re.sub(r"\s+", " ", _strip_code_fences(rewritten or "")).strip().strip('"')
+        if not cleaned:
+            return ""
+        if active_style not in cleaned:
+            max_prefix = max(120, 2048 - len(active_style) - 2)
+            prefix = cleaned.rstrip(" .")
+            if len(prefix) > max_prefix:
+                prefix = prefix[:max_prefix].rsplit(" ", 1)[0].strip(" ,.")
+            cleaned = f"{prefix}. {active_style}" if prefix else active_style
+        return cleaned[:2048]
+    except Exception as exc:
+        print(f"[forge_agent] Gemini safe-rewrite {rewrite_attempt}/3 skipped: {exc}", file=sys.stderr)
+        return ""
+
+
+def _parse_cloudflare_error(resp: requests.Response) -> tuple[list[int], str]:
+    """Extract Cloudflare error codes and message summary from an API response."""
+    codes: list[int] = []
+    messages: list[str] = []
+    raw_text = (resp.text or "").strip()
+    try:
+        data = resp.json()
+    except Exception:
+        data = None
+
+    if isinstance(data, dict):
+        for err in data.get("errors") or []:
+            if isinstance(err, dict):
+                code = err.get("code")
+                if isinstance(code, int):
+                    codes.append(code)
+                elif isinstance(code, str) and code.isdigit():
+                    codes.append(int(code))
+                msg = str(err.get("message") or "").strip()
+                if msg:
+                    messages.append(msg)
+            elif err:
+                messages.append(str(err))
+        for msg_item in data.get("messages") or []:
+            if isinstance(msg_item, dict):
+                m = str(msg_item.get("message") or "").strip()
+                if m:
+                    messages.append(m)
+            elif msg_item:
+                messages.append(str(msg_item))
+
+    combined = " | ".join(messages) if messages else raw_text[:600]
+    return codes, combined
+
+
+def _is_nsfw_or_prompt_rejection(status_code: int, codes: list[int], err_msg: str) -> bool:
+    """Return True when Cloudflare rejected the prompt (including HTTP 400 / code 3007 NSFW)."""
+    lower = err_msg.lower()
+    if 3007 in codes or "nsfw" in lower:
+        return True
+    if status_code == 400:
+        non_prompt_codes = {7000, 7003, 9103, 9109, 10000}
+        if any(c in non_prompt_codes for c in codes):
+            return False
+        if any(tok in lower for tok in ("could not route", "authentication error", "unauthorized", "invalid account")):
+            return False
+        return True
+    return any(tok in lower for tok in ("safety", "content filter", "prohibited", "inappropriate", "input prompt"))
+
+
+def _next_safe_prompt_candidate(
+    original_prompt: str,
+    current_prompt: str,
+    tier: int,
+    tried_prompts: set[str],
+    style_bible: str = LOCKED_STYLE_BIBLE,
+) -> tuple[str | None, int, str]:
+    """Advance through up to 3 PG-metaphor rewrites, then safe atmospheric establishing shot fallback."""
+    while tier < 5:
+        tier += 1
+        candidate = ""
+        label = ""
+        if tier in (1, 2, 3):
+            candidate = _rewrite_prompt_safely_with_gemini(
+                original_prompt,
+                style_bible=style_bible,
+                rewrite_attempt=tier,
+                rejected_prompt=current_prompt,
+            )
+            if candidate and candidate not in tried_prompts:
+                label = f"Gemini PG visual-metaphor rewrite {tier}/3"
+            else:
+                if tier == 1:
+                    candidate = _soften_prompt_for_retry(current_prompt, style_bible=style_bible)
+                    label = "softened PG phrasing (rewrite 1/3)"
+                elif tier == 2:
+                    candidate = _strict_sfw_prompt_for_retry(original_prompt, style_bible=style_bible)
+                    label = "strict PG distillation (rewrite 2/3)"
+                else:
+                    candidate = ""
+        elif tier == 4:
+            candidate = _safe_establishing_prompt(style_bible=style_bible)
+            label = "safe atmospheric establishing shot fallback"
+        elif tier == 5:
+            candidate = ULTRA_MINIMAL_SAFE_PROMPT
+            label = "ultra-minimal scenic fallback"
+
+        candidate = re.sub(r"\s+", " ", candidate.strip())[:2048]
+        if candidate and candidate not in tried_prompts:
+            tried_prompts.add(candidate)
+            return candidate, tier, label
+    return None, tier, "local_fallback"
+
+
+def _write_minimal_png(dest_path: Path, bg_rgb: tuple[int, int, int], mid_rgb: tuple[int, int, int]) -> None:
+    """Pure-Python valid PNG fallback when neither FFmpeg nor Pillow is available."""
+    width, height = 256, 256
+    rows = bytearray()
+    for y in range(height):
+        rows.append(0)
+        t = y / float(height - 1)
+        r = max(0, min(255, int(bg_rgb[0] * (1.0 - t) + mid_rgb[0] * t)))
+        g = max(0, min(255, int(bg_rgb[1] * (1.0 - t) + mid_rgb[1] * t)))
+        b = max(0, min(255, int(bg_rgb[2] * (1.0 - t) + mid_rgb[2] * t)))
+        for x in range(width):
+            delta = (x * 7 + y * 3) % 11
+            rows.extend((min(255, r + delta), min(255, g + delta), min(255, b + delta)))
+
+    def _chunk(tag: bytes, payload: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(payload))
+            + tag
+            + payload
+            + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF)
+        )
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    idat = zlib.compress(bytes(rows))
+    png_bytes = b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
+    dest_path.write_bytes(png_bytes)
+
+
+def _create_fallback_comic_panel(dest_jpg: Path, beat_index: int = 0) -> None:
+    """Generate a stylized dark-blue & warm-orange comic backdrop when FLUX rejects all prompt tiers."""
+    dest_jpg.parent.mkdir(parents=True, exist_ok=True)
+    palettes = [
+        ("#0d1b2a", "#1b3a5c", "#e07a2b"),
+        ("#11192c", "#213a5e", "#d96b27"),
+        ("#0a1626", "#18324f", "#c95d24"),
+        ("#131c31", "#253e63", "#e68a30"),
+    ]
+    bg_hex, mid_hex, glow_hex = palettes[beat_index % len(palettes)]
+
+    vf_complex = (
+        f"drawbox=x=0:y=ih*0.50:w=iw:h=ih*0.50:color={mid_hex}@0.85:t=fill,"
+        f"drawbox=x=iw*0.14:y=ih*0.16:w=iw*0.72:h=ih*0.44:color={glow_hex}@0.18:t=fill,"
+        "vignette=PI/4,setsar=1"
+    )
+    for vf in (vf_complex, "vignette=PI/4,setsar=1", None):
+        cmd = ["ffmpeg", "-y", "-f", "lavfi", "-i", f"color=c={bg_hex}:s=1024x1024:r=1:d=1"]
+        if vf:
+            cmd.extend(["-vf", vf])
+        cmd.extend(["-frames:v", "1", "-q:v", "2", str(dest_jpg)])
+        try:
+            res = run_cmd(cmd, check=False)
+            if res.returncode == 0 and dest_jpg.exists() and dest_jpg.stat().st_size >= 1000:
+                return
+        except Exception:
+            break
+
+    rgb_bg = (int(bg_hex[1:3], 16), int(bg_hex[3:5], 16), int(bg_hex[5:7], 16))
+    rgb_mid = (int(mid_hex[1:3], 16), int(mid_hex[3:5], 16), int(mid_hex[5:7], 16))
+
+    try:
+        from PIL import Image
+
+        img = Image.new("RGB", (1024, 1024), rgb_bg)
+        band = Image.new("RGB", (1024, 512), rgb_mid)
+        img.paste(band, (0, 512))
+        img.save(dest_jpg, format="JPEG", quality=90)
+        if dest_jpg.exists() and dest_jpg.stat().st_size >= 1000:
+            return
+    except Exception:
+        pass
+
+    for existing in sorted(dest_jpg.parent.glob("beat_*.jpg")):
+        if existing != dest_jpg and existing.exists() and existing.stat().st_size >= 1000:
+            shutil.copy2(existing, dest_jpg)
+            return
+
+    _write_minimal_png(dest_jpg, rgb_bg, rgb_mid)
 
 
 def _generate_flux_image(
@@ -1109,6 +1455,8 @@ def _generate_flux_image(
     api_token: str,
     prompt_text: str,
     dest_jpg: Path,
+    beat_index: int = 0,
+    style_bible: str = LOCKED_STYLE_BIBLE,
 ) -> None:
     url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/@cf/black-forest-labs/flux-1-schnell"
     headers = {
@@ -1116,12 +1464,20 @@ def _generate_flux_image(
         "Content-Type": "application/json",
     }
 
-    current_prompt = prompt_text[:2048]
+    active_style = str(style_bible or "").strip() or LOCKED_STYLE_BIBLE
+    original_prompt = re.sub(r"\s+", " ", str(prompt_text or "").strip())[:2048]
+    if not original_prompt:
+        original_prompt = _safe_establishing_prompt(style_bible=active_style)
+
+    current_prompt = original_prompt
+    tried_prompts: set[str] = {current_prompt}
+    nsfw_tier = 0
+    transient_attempts = 0
     last_err = ""
     dest_jpg.parent.mkdir(parents=True, exist_ok=True)
     tmp_raw = dest_jpg.with_suffix(".raw")
 
-    for attempt in range(1, 5):
+    for _ in range(15):
         payload = {
             "prompt": current_prompt,
             "steps": 4,
@@ -1129,35 +1485,68 @@ def _generate_flux_image(
         try:
             resp = requests.post(url, headers=headers, json=payload, timeout=90)
             if resp.status_code in {429, 500, 502, 503, 504}:
-                wait_s = min(20.0, (2 ** attempt) + 0.5)
+                transient_attempts += 1
+                last_err = f"HTTP {resp.status_code}: {resp.text[:400]}"
+                if transient_attempts >= 4:
+                    raise RuntimeError(f"Cloudflare FLUX failed after {transient_attempts} transient errors: {last_err}")
+                wait_s = min(20.0, (2 ** transient_attempts) + 0.5)
                 retry_after = resp.headers.get("Retry-After")
                 if retry_after:
                     try:
                         wait_s = max(wait_s, min(30.0, float(retry_after)))
                     except ValueError:
                         pass
-                last_err = f"HTTP {resp.status_code}: {resp.text[:400]}"
                 print(
-                    f"[forge_agent] Cloudflare FLUX transient {resp.status_code} (attempt {attempt}/4); waiting {wait_s:.1f}s...",
+                    f"[forge_agent] Cloudflare FLUX transient {resp.status_code} (attempt {transient_attempts}/4); waiting {wait_s:.1f}s...",
                     file=sys.stderr,
                 )
                 time.sleep(wait_s)
                 continue
 
-            if resp.status_code == 400 and attempt == 1:
-                last_err = f"HTTP 400: {resp.text[:400]}"
-                softened = _soften_prompt_for_retry(current_prompt)
-                if softened != current_prompt:
-                    print("[forge_agent] Cloudflare FLUX HTTP 400; retrying with softened phrasing...", file=sys.stderr)
-                    current_prompt = softened
-                    continue
+            data: dict[str, Any] | None = None
+            if resp.ok:
+                try:
+                    parsed = resp.json()
+                    if isinstance(parsed, dict):
+                        data = parsed
+                except Exception:
+                    data = None
 
-            if not resp.ok:
-                raise RuntimeError(f"Cloudflare FLUX HTTP {resp.status_code}: {resp.text[:600]}")
+            is_api_failure = (not resp.ok) or (isinstance(data, dict) and data.get("success") is False)
+            if is_api_failure:
+                codes, err_msg = _parse_cloudflare_error(resp)
+                last_err = f"HTTP {resp.status_code} (codes={codes}): {err_msg[:400]}"
+                if _is_nsfw_or_prompt_rejection(resp.status_code, codes, err_msg):
+                    next_prompt, nsfw_tier, tier_label = _next_safe_prompt_candidate(
+                        original_prompt=original_prompt,
+                        current_prompt=current_prompt,
+                        tier=nsfw_tier,
+                        tried_prompts=tried_prompts,
+                        style_bible=active_style,
+                    )
+                    if next_prompt is not None:
+                        print(
+                            f"[forge_agent] Cloudflare FLUX prompt rejected ({last_err}); "
+                            f"retrying with {tier_label}...",
+                            file=sys.stderr,
+                        )
+                        current_prompt = next_prompt
+                        continue
 
-            data = resp.json()
-            if data.get("success") is False:
-                raise RuntimeError(f"Cloudflare FLUX API error: {json.dumps(data.get('errors') or data)[:600]}")
+                    print(
+                        f"[forge_agent] Cloudflare FLUX rejected all prompt tiers ({last_err}); "
+                        f"generating local comic panel fallback -> {dest_jpg.name}",
+                        file=sys.stderr,
+                    )
+                    _create_fallback_comic_panel(dest_jpg, beat_index=beat_index)
+                    return
+
+                if not resp.ok:
+                    raise RuntimeError(f"Cloudflare FLUX HTTP {resp.status_code}: {err_msg[:600]}")
+                raise RuntimeError(f"Cloudflare FLUX API error: {err_msg[:600]}")
+
+            if not isinstance(data, dict):
+                raise RuntimeError(f"Cloudflare FLUX returned non-JSON HTTP {resp.status_code}: {resp.text[:500]}")
 
             b64_image = (data.get("result") or {}).get("image")
             if not b64_image or not isinstance(b64_image, str):
@@ -1183,18 +1572,27 @@ def _generate_flux_image(
                     dest_jpg.write_bytes(img_bytes)
             return
         except requests.RequestException as exc:
+            transient_attempts += 1
             last_err = str(exc)
-            if attempt < 4:
-                wait_s = 2 ** attempt
+            if transient_attempts < 4:
+                wait_s = 2 ** transient_attempts
                 print(
-                    f"[forge_agent] Cloudflare FLUX network exception (attempt {attempt}/4): {exc}; retrying in {wait_s}s...",
+                    f"[forge_agent] Cloudflare FLUX network exception (attempt {transient_attempts}/4): {exc}; retrying in {wait_s}s...",
                     file=sys.stderr,
                 )
                 time.sleep(wait_s)
                 continue
             raise RuntimeError(f"Cloudflare FLUX request failed after retries: {exc}") from exc
 
-    raise RuntimeError(f"Cloudflare FLUX failed after 4 attempts: {last_err}")
+    if "3007" in last_err or "nsfw" in last_err.lower() or "HTTP 400" in last_err:
+        print(
+            f"[forge_agent] Cloudflare FLUX exhausted retry budget ({last_err}); "
+            f"generating local comic panel fallback -> {dest_jpg.name}",
+            file=sys.stderr,
+        )
+        _create_fallback_comic_panel(dest_jpg, beat_index=beat_index)
+        return
+    raise RuntimeError(f"Cloudflare FLUX failed after retries: {last_err}")
 
 
 def stage_images() -> None:
@@ -1213,6 +1611,7 @@ def stage_images() -> None:
         raise RuntimeError(msg)
 
     beats: list[dict[str, Any]] = storyboard["beats"]
+    style_bible = str(storyboard.get("style_bible") or "").strip() or LOCKED_STYLE_BIBLE
 
     # Remove stale beat images above current beat count
     for old_img in WORK_DIR.glob("beat_*.jpg"):
@@ -1223,7 +1622,14 @@ def stage_images() -> None:
             dest_jpg = WORK_DIR / f"beat_{idx:03d}.jpg"
             prompt_txt = str(beat.get("image_prompt") or "").strip()[:2048]
             print(f"[forge_agent] Generating keyframe {idx + 1}/{len(beats)} -> {dest_jpg.name}", flush=True)
-            _generate_flux_image(account_id, api_token, prompt_txt, dest_jpg)
+            _generate_flux_image(
+                account_id,
+                api_token,
+                prompt_txt,
+                dest_jpg,
+                beat_index=idx,
+                style_bible=style_bible,
+            )
             beat["image_file"] = dest_jpg.name
         save_json(WORK_DIR / "storyboard.json", storyboard)
     except Exception as exc:
