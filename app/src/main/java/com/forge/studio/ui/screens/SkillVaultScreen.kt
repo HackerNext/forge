@@ -6,6 +6,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -28,12 +29,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Edit
-import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.MenuBook
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material3.AlertDialog
@@ -61,6 +63,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.forge.studio.domain.model.AgentSkillPack
@@ -81,6 +84,7 @@ import com.forge.studio.ui.theme.ForgeColors
 fun SkillVaultScreen(
     uiState: ForgeUiState,
     viewModel: ForgeViewModel,
+    onOpenTutorial: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var showBrandVault by remember { mutableStateOf(false) }
@@ -103,14 +107,59 @@ fun SkillVaultScreen(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // Sub-mode switcher: Agent Skills vs Brand Kits
+        // Vault Quick Guide Banner
+        item {
+            Surface(
+                color = ForgeColors.CyanSoft,
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, ForgeColors.ElectricCyan.copy(alpha = 0.35f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onOpenTutorial)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 11.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(
+                        Icons.Rounded.MenuBook,
+                        contentDescription = null,
+                        tint = ForgeColors.ElectricCyan,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "How Vault Works",
+                            color = ForgeColors.TextPrimary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "Learn Skills, Brand Kits & Safe Zones in plain English",
+                            color = ForgeColors.TextSecondary,
+                            fontSize = 11.sp
+                        )
+                    }
+                    Icon(
+                        Icons.Rounded.ChevronRight,
+                        contentDescription = null,
+                        tint = ForgeColors.ElectricCyan
+                    )
+                }
+            }
+        }
+
+        // Sub-mode switcher: Skills vs Brand Kits
         item {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 ElasticClayChip(
-                    label = "Agent Skills (${uiState.skills.count { it.enabled }}/${uiState.skills.size})",
+                    label = "Skills (${uiState.skills.count { it.enabled }}/${uiState.skills.size})",
                     selected = !showBrandVault,
                     accentColor = ForgeColors.MoltenOrange,
                     leadingIcon = { Icon(Icons.Rounded.Code, null, modifier = Modifier.size(15.dp)) },
@@ -129,16 +178,15 @@ fun SkillVaultScreen(
         }
 
         if (!showBrandVault) {
-            // Import Card: .skill / .zip upload + GitHub Repo Importer + New Skill
             item {
                 ClayGlassCard(
-                    cornerRadius = 24.dp,
+                    cornerRadius = 18.dp,
                     highlightColor = ForgeColors.ElectricCyan,
                     contentPadding = PaddingValues(14.dp)
                 ) {
                     SectionHeader(
-                        title = "Import & Author SKILL.md Packs",
-                        subtitle = "Supports .skill / .zip archives, individual .md/.py/.sh/.tsx/.ttf/.mp3 files, or GitHub repos"
+                        title = "Add Skills",
+                        subtitle = "Upload .skill / .zip / files, import from GitHub, or create your own"
                     )
                     Spacer(Modifier.height(10.dp))
 
@@ -151,7 +199,7 @@ fun SkillVaultScreen(
                         ) {
                             Icon(Icons.Rounded.UploadFile, null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("Upload .skill / Files", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                            Text("Upload Files", fontWeight = FontWeight.Bold, fontSize = 12.sp, maxLines = 1)
                         }
 
                         ElasticGlassOutlinedButton(
@@ -160,7 +208,7 @@ fun SkillVaultScreen(
                         ) {
                             Icon(Icons.Rounded.Add, null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text("New", fontSize = 12.sp)
+                            Text("New", fontSize = 12.sp, maxLines = 1)
                         }
                     }
 
@@ -173,10 +221,10 @@ fun SkillVaultScreen(
                         OutlinedTextField(
                             value = githubRepoInput,
                             onValueChange = { githubRepoInput = it },
-                            label = { Text("GitHub Skills Repo (owner/repo)") },
+                            label = { Text("GitHub Repo (owner/repo)") },
                             singleLine = true,
                             modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(14.dp),
+                            shape = RoundedCornerShape(12.dp),
                             colors = vaultFieldColors()
                         )
                         ElasticClayButton(
@@ -212,10 +260,9 @@ fun SkillVaultScreen(
                 }
             }
 
-            // Skill Packs List
             items(uiState.skills, key = { it.id }) { skill ->
                 ClayGlassCard(
-                    cornerRadius = 22.dp,
+                    cornerRadius = 18.dp,
                     highlightColor = if (skill.enabled) ForgeColors.EmeraldOk else ForgeColors.BorderSubtle,
                     contentPadding = PaddingValues(14.dp)
                 ) {
@@ -232,7 +279,10 @@ fun SkillVaultScreen(
                                 Text(
                                     text = skill.name,
                                     style = MaterialTheme.typography.titleSmall,
-                                    color = ForgeColors.TextPrimary
+                                    color = ForgeColors.TextPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
                                 )
                                 StatusBadge(
                                     label = if (skill.isBuiltIn) "CORE" else "CUSTOM",
@@ -241,8 +291,8 @@ fun SkillVaultScreen(
                             }
                             Spacer(Modifier.height(2.dp))
                             Text(
-                                text = skill.slug,
-                                color = ForgeColors.MoltenOrange,
+                                text = "${skill.slug} · ${skill.files.size} file${if (skill.files.size == 1) "" else "s"}",
+                                color = ForgeColors.TextMuted,
                                 fontFamily = FontFamily.Monospace,
                                 fontSize = 11.sp
                             )
@@ -265,21 +315,11 @@ fun SkillVaultScreen(
                         style = MaterialTheme.typography.bodySmall
                     )
 
-                    Spacer(Modifier.height(8.dp))
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        StatusBadge(label = skill.sourceLabel, color = ForgeColors.TextMuted)
-                        skill.files.forEach { file ->
-                            StatusBadge(label = file.relativePath, color = ForgeColors.ElectricCyan)
-                        }
-                    }
-
                     Spacer(Modifier.height(10.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         ElasticGlassOutlinedButton(
                             onClick = { editingSkill = skill },
                             accentColor = ForgeColors.ElectricCyan,
@@ -287,7 +327,7 @@ fun SkillVaultScreen(
                         ) {
                             Icon(Icons.Rounded.Edit, null, modifier = Modifier.size(15.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("Edit SKILL.md & Scripts", fontSize = 12.sp)
+                            Text("Edit Rules & Files", fontSize = 12.sp, maxLines = 1)
                         }
 
                         if (!skill.isBuiltIn) {
@@ -324,7 +364,7 @@ fun SkillVaultScreen(
         AlertDialog(
             onDismissRequest = { showNewSkillDialog = false },
             containerColor = ForgeColors.SurfaceClay,
-            title = { Text("Create Agent Skill Pack", color = ForgeColors.TextPrimary) },
+            title = { Text("Create Skill Pack", color = ForgeColors.TextPrimary) },
             text = {
                 OutlinedTextField(
                     value = name,
@@ -339,7 +379,7 @@ fun SkillVaultScreen(
                     viewModel.createEmptySkill(name)
                     showNewSkillDialog = false
                 }) {
-                    Text("Create", color = ForgeColors.MoltenOrange)
+                    Text("Create", color = ForgeColors.MoltenOrange, fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {
@@ -403,7 +443,7 @@ private fun SkillMarkdownEditorDialog(
                         OutlinedTextField(
                             value = newSubPath,
                             onValueChange = { newSubPath = it },
-                            placeholder = { Text("scripts/helper.py or templates/Card.tsx", fontSize = 11.sp) },
+                            placeholder = { Text("scripts/helper.py", fontSize = 11.sp) },
                             singleLine = true,
                             modifier = Modifier.weight(1f),
                             colors = vaultFieldColors()
@@ -423,7 +463,7 @@ private fun SkillMarkdownEditorDialog(
 
                 if (currentEntry?.isBinaryBase64 == true) {
                     Text(
-                        text = "Binary asset (${currentEntry.content.length} base64 chars). Synced automatically to GitHub.",
+                        text = "Binary asset (${currentEntry.content.length} base64 chars).",
                         color = ForgeColors.TextSecondary,
                         fontSize = 12.sp
                     )
@@ -440,7 +480,7 @@ private fun SkillMarkdownEditorDialog(
                         cursorBrush = SolidColor(ForgeColors.MoltenOrange),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(270.dp)
+                            .height(260.dp)
                             .clip(RoundedCornerShape(12.dp))
                             .background(Color(0xFF06080E))
                             .border(1.dp, ForgeColors.BorderSubtle, RoundedCornerShape(12.dp))
@@ -501,35 +541,36 @@ private fun BrandKitVaultSection(
         }
 
         ClayGlassCard(
-            cornerRadius = 24.dp,
+            cornerRadius = 18.dp,
             highlightColor = parseHexColor(draft.primaryHex, ForgeColors.MoltenOrange),
             contentPadding = PaddingValues(14.dp)
         ) {
             SectionHeader(
-                title = "Brand Kit Designer",
-                subtitle = "Exported to remotion-engine/brand/brand_kit.json"
+                title = "Brand Kit",
+                subtitle = "Colors, font, logo & safe-zone framing"
             )
             Spacer(Modifier.height(10.dp))
 
             OutlinedTextField(
                 value = draft.name,
                 onValueChange = { draft = draft.copy(name = it) },
-                label = { Text("Brand Kit Name") },
+                label = { Text("Brand Name") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
                 colors = vaultFieldColors()
             )
             Spacer(Modifier.height(8.dp))
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 ColorHexField(
-                    label = "Primary Hex",
+                    label = "Primary",
                     value = draft.primaryHex,
                     onValueChange = { draft = draft.copy(primaryHex = it) },
                     modifier = Modifier.weight(1f)
                 )
                 ColorHexField(
-                    label = "Accent Hex",
+                    label = "Accent",
                     value = draft.accentHex,
                     onValueChange = { draft = draft.copy(accentHex = it) },
                     modifier = Modifier.weight(1f)
@@ -539,7 +580,7 @@ private fun BrandKitVaultSection(
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 ColorHexField(
-                    label = "Background Hex",
+                    label = "Background",
                     value = draft.backgroundHex,
                     onValueChange = { draft = draft.copy(backgroundHex = it) },
                     modifier = Modifier.weight(1f)
@@ -547,9 +588,10 @@ private fun BrandKitVaultSection(
                 OutlinedTextField(
                     value = draft.fontFamily,
                     onValueChange = { draft = draft.copy(fontFamily = it) },
-                    label = { Text("Font Family") },
+                    label = { Text("Font") },
                     singleLine = true,
                     modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp),
                     colors = vaultFieldColors()
                 )
             }
@@ -558,18 +600,19 @@ private fun BrandKitVaultSection(
             OutlinedTextField(
                 value = draft.watermarkLabel,
                 onValueChange = { draft = draft.copy(watermarkLabel = it) },
-                label = { Text("Watermark Badge Label") },
+                label = { Text("Watermark Label") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
                 colors = vaultFieldColors()
             )
             Spacer(Modifier.height(10.dp))
 
             Text(
-                text = "SAFE-ZONE PRESET",
-                color = ForgeColors.TextMuted,
-                fontFamily = FontFamily.Monospace,
-                fontSize = 10.sp
+                text = "Safe Zone",
+                color = ForgeColors.TextSecondary,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium
             )
             Spacer(Modifier.height(6.dp))
             Row(
@@ -597,7 +640,7 @@ private fun BrandKitVaultSection(
                 ) {
                     Icon(Icons.Rounded.Image, null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text(draft.watermarkLogoName ?: "Attach Logo", fontSize = 12.sp)
+                    Text(draft.watermarkLogoName ?: "Attach Logo", fontSize = 12.sp, maxLines = 1)
                 }
 
                 ElasticClayButton(
@@ -605,7 +648,7 @@ private fun BrandKitVaultSection(
                     containerColor = ForgeColors.MoltenOrange,
                     modifier = Modifier.weight(1f)
                 ) {
-                    Text("Save Brand Kit", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    Text("Save Brand Kit", fontWeight = FontWeight.Bold, fontSize = 12.sp, maxLines = 1)
                 }
             }
         }
@@ -630,13 +673,14 @@ private fun ColorHexField(
         leadingIcon = {
             Box(
                 modifier = Modifier
-                    .size(18.dp)
+                    .size(16.dp)
                     .clip(CircleShape)
                     .background(swatch)
                     .border(1.dp, Color.White.copy(alpha = 0.5f), CircleShape)
             )
         },
         singleLine = true,
+        shape = RoundedCornerShape(12.dp),
         modifier = modifier,
         colors = vaultFieldColors()
     )
@@ -649,5 +693,7 @@ private fun vaultFieldColors() = OutlinedTextFieldDefaults.colors(
     focusedTextColor = ForgeColors.TextPrimary,
     unfocusedTextColor = ForgeColors.TextPrimary,
     focusedLabelColor = ForgeColors.MoltenOrange,
-    unfocusedLabelColor = ForgeColors.TextSecondary
+    unfocusedLabelColor = ForgeColors.TextSecondary,
+    focusedContainerColor = ForgeColors.SurfaceDark,
+    unfocusedContainerColor = ForgeColors.SurfaceDark
 )

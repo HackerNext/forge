@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -53,11 +54,11 @@ import androidx.compose.ui.unit.sp
 import com.forge.studio.ui.theme.ForgeColors
 
 /**
- * Elastic spring press animation applied to buttons, chips, and tactile clay cards.
+ * Elastic spring press animation applied to buttons, chips, and interactive cards.
  */
 fun Modifier.elasticTouch(
     interactionSource: MutableInteractionSource,
-    pressedScale: Float = 0.94f
+    pressedScale: Float = 0.96f
 ): Modifier = composed {
     val isPressed by interactionSource.collectIsPressedAsState()
     val scale by animateFloatAsState(
@@ -75,13 +76,13 @@ fun Modifier.elasticTouch(
 }
 
 /**
- * 3D Claymorphic + Glassmorphic elevated card container following Apple HIG spacing and radii.
+ * Clean elevated dark card container with restrained border and consistent spacing.
  */
 @Composable
 fun ClayGlassCard(
     modifier: Modifier = Modifier,
-    cornerRadius: Dp = 22.dp,
-    highlightColor: Color = Color.White,
+    cornerRadius: Dp = 18.dp,
+    highlightColor: Color = ForgeColors.BorderSubtle,
     containerColor: Color = ForgeColors.SurfaceClay,
     contentPadding: PaddingValues = PaddingValues(16.dp),
     onClick: (() -> Unit)? = null,
@@ -91,20 +92,20 @@ fun ClayGlassCard(
     val shape = RoundedCornerShape(cornerRadius)
     val borderBrush = Brush.verticalGradient(
         colors = listOf(
-            highlightColor.copy(alpha = 0.22f),
-            highlightColor.copy(alpha = 0.04f)
+            highlightColor.copy(alpha = 0.24f),
+            ForgeColors.BorderSubtle.copy(alpha = 0.35f)
         )
     )
     val surfaceBrush = Brush.verticalGradient(
         colors = listOf(
-            containerColor.copy(alpha = 0.96f),
-            ForgeColors.SurfaceGlass
+            containerColor.copy(alpha = 0.92f),
+            ForgeColors.SurfaceDark.copy(alpha = 0.96f)
         )
     )
 
     val clickMod = if (onClick != null) {
         Modifier
-            .elasticTouch(interactionSource, 0.97f)
+            .elasticTouch(interactionSource, 0.98f)
             .clickable(
                 interactionSource = interactionSource,
                 indication = null,
@@ -117,10 +118,10 @@ fun ClayGlassCard(
     Box(
         modifier = modifier
             .shadow(
-                elevation = 14.dp,
+                elevation = 4.dp,
                 shape = shape,
-                ambientColor = Color.Black.copy(alpha = 0.55f),
-                spotColor = highlightColor.copy(alpha = 0.14f)
+                ambientColor = Color.Black.copy(alpha = 0.35f),
+                spotColor = Color.Black.copy(alpha = 0.25f)
             )
             .clip(shape)
             .background(surfaceBrush)
@@ -139,11 +140,11 @@ fun ElasticClayButton(
     enabled: Boolean = true,
     containerColor: Color = ForgeColors.MoltenOrange,
     contentColor: Color = Color(0xFF090B12),
-    contentPadding: PaddingValues = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+    contentPadding: PaddingValues = PaddingValues(horizontal = 16.dp, vertical = 11.dp),
     content: @Composable RowScope.() -> Unit
 ) {
     val interactionSource = remember { MutableInteractionSource() }
-    val shape = RoundedCornerShape(16.dp)
+    val shape = RoundedCornerShape(14.dp)
     val colors: ButtonColors = ButtonDefaults.buttonColors(
         containerColor = containerColor,
         contentColor = contentColor,
@@ -159,18 +160,12 @@ fun ElasticClayButton(
         colors = colors,
         contentPadding = contentPadding,
         elevation = ButtonDefaults.buttonElevation(
-            defaultElevation = 8.dp,
-            pressedElevation = 2.dp
+            defaultElevation = 2.dp,
+            pressedElevation = 0.dp
         ),
         modifier = modifier
-            .elasticTouch(interactionSource, 0.94f)
-            .border(
-                width = 1.dp,
-                brush = Brush.verticalGradient(
-                    listOf(Color.White.copy(alpha = 0.32f), Color.Transparent)
-                ),
-                shape = shape
-            ),
+            .heightIn(min = 44.dp)
+            .elasticTouch(interactionSource, 0.96f),
         content = content
     )
 }
@@ -185,20 +180,22 @@ fun ElasticGlassOutlinedButton(
     content: @Composable RowScope.() -> Unit
 ) {
     val interactionSource = remember { MutableInteractionSource() }
-    val shape = RoundedCornerShape(16.dp)
+    val shape = RoundedCornerShape(14.dp)
 
     OutlinedButton(
         onClick = onClick,
         enabled = enabled,
         interactionSource = interactionSource,
         shape = shape,
-        border = BorderStroke(1.dp, accentColor.copy(alpha = 0.42f)),
+        border = BorderStroke(1.dp, accentColor.copy(alpha = 0.35f)),
         colors = ButtonDefaults.outlinedButtonColors(
-            containerColor = ForgeColors.SurfaceGlass,
+            containerColor = ForgeColors.SurfaceDark.copy(alpha = 0.75f),
             contentColor = ForgeColors.TextPrimary
         ),
         contentPadding = contentPadding,
-        modifier = modifier.elasticTouch(interactionSource, 0.94f),
+        modifier = modifier
+            .heightIn(min = 42.dp)
+            .elasticTouch(interactionSource, 0.96f),
         content = content
     )
 }
@@ -213,9 +210,9 @@ fun ElasticClayChip(
     leadingIcon: (@Composable () -> Unit)? = null
 ) {
     val interactionSource = remember { MutableInteractionSource() }
-    val shape = RoundedCornerShape(999.dp)
-    val bg = if (selected) accentColor.copy(alpha = 0.22f) else ForgeColors.SurfaceClay
-    val borderColor = if (selected) accentColor.copy(alpha = 0.72f) else ForgeColors.BorderGlass
+    val shape = RoundedCornerShape(12.dp)
+    val bg = if (selected) accentColor.copy(alpha = 0.16f) else ForgeColors.SurfaceDark
+    val borderColor = if (selected) accentColor.copy(alpha = 0.55f) else ForgeColors.BorderSubtle
     val textColor = if (selected) accentColor else ForgeColors.TextSecondary
 
     Surface(
@@ -224,11 +221,11 @@ fun ElasticClayChip(
         color = bg,
         shape = shape,
         border = BorderStroke(1.dp, borderColor),
-        shadowElevation = if (selected) 6.dp else 2.dp,
-        modifier = modifier.elasticTouch(interactionSource, 0.93f)
+        shadowElevation = 0.dp,
+        modifier = modifier.elasticTouch(interactionSource, 0.96f)
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
@@ -237,7 +234,7 @@ fun ElasticClayChip(
                 text = label,
                 color = textColor,
                 fontSize = 12.sp,
-                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
@@ -254,9 +251,9 @@ fun StatusBadge(
 ) {
     Surface(
         modifier = modifier,
-        color = color.copy(alpha = 0.16f),
+        color = color.copy(alpha = 0.14f),
         shape = RoundedCornerShape(999.dp),
-        border = BorderStroke(1.dp, color.copy(alpha = 0.45f))
+        border = BorderStroke(1.dp, color.copy(alpha = 0.34f))
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
@@ -276,7 +273,7 @@ fun StatusBadge(
                 color = color,
                 fontSize = 10.sp,
                 fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.Bold,
+                fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )

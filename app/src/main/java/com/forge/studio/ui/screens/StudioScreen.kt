@@ -28,6 +28,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Code
+import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.Pause
@@ -38,6 +39,7 @@ import androidx.compose.material.icons.rounded.RocketLaunch
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Subtitles
 import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -45,6 +47,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -101,12 +104,17 @@ fun StudioScreen(
 ) {
     var subTab by remember { mutableStateOf(StudioSubTab.MONITOR_AND_PLAYER) }
 
+    LaunchedEffect(uiState.openStudioCodeTabRequest) {
+        if (uiState.openStudioCodeTabRequest > 0) {
+            subTab = StudioSubTab.CODE_AND_FX
+        }
+    }
+
     Column(
         modifier = modifier
             .fillMaxSize()
             .background(Color.Transparent)
     ) {
-        // Sub-Tab Switcher: Live Monitor & Player vs Code & FFmpeg FX
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -114,7 +122,7 @@ fun StudioScreen(
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             ElasticClayChip(
-                label = "Monitor & Player",
+                label = "Player & Monitor",
                 selected = subTab == StudioSubTab.MONITOR_AND_PLAYER,
                 accentColor = ForgeColors.MoltenOrange,
                 leadingIcon = { Icon(Icons.Rounded.Movie, null, modifier = Modifier.size(15.dp)) },
@@ -122,7 +130,7 @@ fun StudioScreen(
                 onClick = { subTab = StudioSubTab.MONITOR_AND_PLAYER }
             )
             ElasticClayChip(
-                label = "Code & FFmpeg FX",
+                label = "Code & FX",
                 selected = subTab == StudioSubTab.CODE_AND_FX,
                 accentColor = ForgeColors.ElectricCyan,
                 leadingIcon = { Icon(Icons.Rounded.Code, null, modifier = Modifier.size(15.dp)) },
@@ -155,9 +163,25 @@ private fun MonitorAndPlayerContent(
     val storyboard = project.storyboard
     val activeVideoFile = project.activeVideoPath?.let(::File)?.takeIf { it.exists() }
     val latestJob = project.renderJobs.firstOrNull()
+    val isRenderActive = uiState.isDispatchingRender ||
+        latestJob?.status == CloudRunStatus.IN_PROGRESS ||
+        latestJob?.status == CloudRunStatus.QUEUED
+    val isCompleted = activeVideoFile != null || latestJob?.status == CloudRunStatus.COMPLETED_SUCCESS
+    val isFailed = latestJob?.status == CloudRunStatus.COMPLETED_FAILURE ||
+        latestJob?.status == CloudRunStatus.CANCELLED
 
-    var showCloudPlayer by remember(activeVideoFile?.absolutePath) {
-        mutableStateOf(activeVideoFile != null)
+    var showDeleteConfirm by remember { mutableStateOf(false) }
+
+    var showCloudPlayer by remember(project.id, activeVideoFile?.absolutePath) {
+        mutableStateOf(activeVideoFile != null && !isRenderActive)
+    }
+
+    LaunchedEffect(project.id, latestJob?.jobId, latestJob?.status, activeVideoFile?.absolutePath, uiState.isDispatchingRender) {
+        showCloudPlayer = when {
+            isRenderActive -> false
+            activeVideoFile != null -> true
+            else -> false
+        }
     }
 
     val totalFrames = (storyboard?.totalFrames ?: (project.fps * project.durationSec)).coerceAtLeast(30)
@@ -179,10 +203,71 @@ private fun MonitorAndPlayerContent(
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // 1. Live 6-Stage Cloud Pipeline Stepper
+        // 1. Active Project Header + Delete Option
         item {
             ClayGlassCard(
-                cornerRadius = 24.dp,
+                cornerRadius = 18.dp,
+                highlightColor = when {
+                    isRenderActive -> ForgeColors.MoltenOrange
+                    isCompleted -> ForgeColors.EmeraldOk
+                    isFailed -> ForgeColors.RoseError
+                    else -> ForgeColors.BorderSubtle
+                },
+                contentPadding = PaddingValues(14.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = project.name,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = ForgeColors.TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = "${project.aspectRatio.label} · ${project.durationSec}s · ${project.fps} FPS",
+                            color = ForgeColors.TextSecondary,
+                            fontSize = 12.sp
+                        )
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        val (badgeLabel, badgeColor) = when {
+                            isRenderActive -> "RENDERING" to ForgeColors.MoltenOrange
+                            isCompleted -> "COMPLETED" to ForgeColors.EmeraldOk
+                            isFailed -> "FAILED" to ForgeColors.RoseError
+                            else -> "DRAFT" to ForgeColors.TextMuted
+                        }
+                        StatusBadge(label = badgeLabel, color = badgeColor, showDot = true)
+                        if (isCompleted || isFailed || project.lastPrompt.isNotBlank()) {
+                            IconButton(
+                                onClick = { showDeleteConfirm = true },
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Delete,
+                                    contentDescription = "Delete project",
+                                    tint = ForgeColors.RoseError,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Live 6-Stage Cloud Pipeline Stepper
+        item {
+            ClayGlassCard(
+                cornerRadius = 18.dp,
                 highlightColor = ForgeColors.ElectricCyan,
                 contentPadding = PaddingValues(14.dp)
             ) {
@@ -192,11 +277,9 @@ private fun MonitorAndPlayerContent(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "LIVE PIPELINE MONITOR",
-                        color = ForgeColors.TextSecondary,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold
+                        text = "Pipeline Progress",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = ForgeColors.TextPrimary
                     )
                     if (latestJob != null) {
                         val badgeColor = when (latestJob.status) {
@@ -205,7 +288,11 @@ private fun MonitorAndPlayerContent(
                             CloudRunStatus.IN_PROGRESS -> ForgeColors.MoltenOrange
                             else -> ForgeColors.AmberWarn
                         }
-                        StatusBadge(label = latestJob.status.name, color = badgeColor, showDot = true)
+                        StatusBadge(
+                            label = latestJob.status.name.replace('_', ' '),
+                            color = badgeColor,
+                            showDot = true
+                        )
                     } else {
                         StatusBadge(label = "IDLE", color = ForgeColors.TextMuted)
                     }
@@ -213,7 +300,6 @@ private fun MonitorAndPlayerContent(
 
                 Spacer(Modifier.height(10.dp))
 
-                // Planning -> Voice & B-Roll -> FFmpeg Cut -> Remotion Render -> Visual QA -> Done
                 val activeStageIdx = when {
                     latestJob == null -> -1
                     latestJob.status == CloudRunStatus.COMPLETED_SUCCESS -> PipelineStage.DONE.index
@@ -239,12 +325,12 @@ private fun MonitorAndPlayerContent(
                         }
 
                         Surface(
-                            color = pillColor.copy(alpha = if (active || completed) 0.18f else 0.08f),
+                            color = pillColor.copy(alpha = if (active || completed) 0.16f else 0.06f),
                             shape = RoundedCornerShape(999.dp),
-                            border = BorderStroke(1.dp, pillColor.copy(alpha = if (active) 0.8f else 0.35f))
+                            border = BorderStroke(1.dp, pillColor.copy(alpha = if (active) 0.7f else 0.28f))
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(5.dp)
                             ) {
@@ -253,7 +339,7 @@ private fun MonitorAndPlayerContent(
                                 } else {
                                     Box(
                                         modifier = Modifier
-                                            .size(7.dp)
+                                            .size(6.dp)
                                             .clip(CircleShape)
                                             .background(pillColor)
                                     )
@@ -269,57 +355,68 @@ private fun MonitorAndPlayerContent(
                     }
                 }
 
-                if (uiState.isDispatchingRender) {
-                    Spacer(Modifier.height(8.dp))
+                if (isRenderActive) {
+                    Spacer(Modifier.height(10.dp))
                     Text(
                         text = uiState.agentStatusMessage,
                         color = ForgeColors.ElectricCyan,
                         fontFamily = FontFamily.Monospace,
                         fontSize = 11.sp
                     )
+                } else if (isFailed && !latestJob?.diagnosticsMessage.isNullOrBlank()) {
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        text = latestJob?.diagnosticsMessage?.take(180).orEmpty(),
+                        color = ForgeColors.RoseError,
+                        fontSize = 11.sp,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
 
                 if (latestJob?.runId != null) {
-                    Spacer(Modifier.height(8.dp))
+                    Spacer(Modifier.height(10.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         ElasticGlassOutlinedButton(
                             onClick = { viewModel.loadRunLogs(latestJob.runId) },
                             accentColor = ForgeColors.ElectricCyan,
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            modifier = Modifier.weight(1f)
                         ) {
                             Icon(Icons.Rounded.Visibility, null, modifier = Modifier.size(14.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text("Job Logs", fontSize = 11.sp)
+                            Text("Job Logs", fontSize = 11.sp, maxLines = 1)
                         }
                         ElasticGlassOutlinedButton(
                             onClick = { viewModel.downloadRunArtifactManually(latestJob.runId) },
                             accentColor = ForgeColors.EmeraldOk,
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            modifier = Modifier.weight(1f)
                         ) {
                             Icon(Icons.Rounded.Refresh, null, modifier = Modifier.size(14.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text("Fetch Artifact", fontSize = 11.sp)
+                            Text("Fetch Video", fontSize = 11.sp, maxLines = 1)
                         }
                     }
                 }
             }
         }
 
-        // 2. Preview Mode Toggle (ExoPlayer vs Live Storyboard Canvas)
+        // 3. Preview Toggle + Video Viewport
         item {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 ElasticClayChip(
-                    label = "Storyboard Preview",
+                    label = "Storyboard",
                     selected = !showCloudPlayer,
                     accentColor = ForgeColors.MoltenOrange,
                     modifier = Modifier.weight(1f),
                     onClick = { showCloudPlayer = false }
                 )
                 ElasticClayChip(
-                    label = if (activeVideoFile != null) "Cloud MP4 (ExoPlayer)" else "Cloud MP4 (Pending)",
+                    label = if (activeVideoFile != null) "Cloud Video" else "Video Pending",
                     selected = showCloudPlayer,
                     accentColor = ForgeColors.EmeraldOk,
                     modifier = Modifier.weight(1f),
@@ -327,24 +424,23 @@ private fun MonitorAndPlayerContent(
                         if (activeVideoFile != null) {
                             showCloudPlayer = true
                         } else {
-                            viewModel.showMessage("Run Cloud Engine first to stream forge_final.mp4.")
+                            viewModel.showMessage("Render a reel first to play the finished video.")
                         }
                     }
                 )
             }
-        }
 
-        // 3. Video Viewport
-        item {
+            Spacer(Modifier.height(10.dp))
+
             val ratio = (project.aspectRatio.width.toFloat() / project.aspectRatio.height.toFloat())
                 .coerceIn(0.5f, 1.85f)
 
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(22.dp))
+                    .clip(RoundedCornerShape(18.dp))
                     .background(Color.Black)
-                    .border(1.dp, ForgeColors.BorderGlass, RoundedCornerShape(22.dp)),
+                    .border(1.dp, ForgeColors.BorderSubtle, RoundedCornerShape(18.dp)),
                 contentAlignment = Alignment.Center
             ) {
                 if (showCloudPlayer && activeVideoFile != null) {
@@ -367,7 +463,7 @@ private fun MonitorAndPlayerContent(
 
         if (!showCloudPlayer) {
             item {
-                ClayGlassCard(cornerRadius = 18.dp, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)) {
+                ClayGlassCard(cornerRadius = 16.dp, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -412,41 +508,46 @@ private fun MonitorAndPlayerContent(
             }
         }
 
-        // 4. Visual QA Frame Strip (10%, 50%, 90%) + Export to Movies/Forge/ & Share
+        // 4. QA Snapshots + Clean Action Buttons
         item {
             SectionHeader(
-                title = "Visual QA Frames & Export",
-                subtitle = latestJob?.qaReport?.verdict
+                title = "Export & Actions",
+                subtitle = latestJob?.qaReport?.verdict?.ifBlank { null }
                     ?: latestJob?.report?.let {
                         "${it.width}x${it.height} · ${String.format("%.1f", it.durationSec)}s · ${it.fileSizeBytes / 1024} KB"
                     }
-                    ?: "Post-render 10% / 50% / 90% frames inspected by Gemini Vision"
             )
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(10.dp))
 
             if (latestJob != null && latestJob.localFramePaths.isNotEmpty()) {
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    itemsIndexed(latestJob.localFramePaths) { idx, path ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    latestJob.localFramePaths.take(3).forEachIndexed { idx, path ->
                         val label = when (idx) {
-                            0 -> "QA 10%"
-                            1 -> "QA 50%"
-                            2 -> "QA 90%"
-                            else -> "QA #${idx + 1}"
+                            0 -> "10%"
+                            1 -> "50%"
+                            2 -> "90%"
+                            else -> "#${idx + 1}"
                         }
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
                             AsyncImage(
                                 model = File(path),
-                                contentDescription = label,
+                                contentDescription = "QA $label",
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier
-                                    .width(92.dp)
-                                    .height(136.dp)
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .border(1.dp, ForgeColors.BorderGlass, RoundedCornerShape(14.dp))
+                                    .fillMaxWidth()
+                                    .height(126.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .border(1.dp, ForgeColors.BorderSubtle, RoundedCornerShape(12.dp))
                             )
                             Spacer(Modifier.height(4.dp))
                             Text(
-                                text = label,
+                                text = "QA $label",
                                 color = ForgeColors.ElectricCyan,
                                 fontSize = 10.sp,
                                 fontFamily = FontFamily.Monospace,
@@ -455,67 +556,116 @@ private fun MonitorAndPlayerContent(
                         }
                     }
                 }
-                Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.height(12.dp))
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                ElasticClayButton(
-                    onClick = { viewModel.launchFullCloudPipeline("") },
-                    enabled = !uiState.isDispatchingRender,
-                    containerColor = ForgeColors.MoltenOrange,
-                    modifier = Modifier.weight(1f)
+            if (activeVideoFile != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Icon(Icons.Rounded.RocketLaunch, null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text(if (uiState.isDispatchingRender) "Rendering..." else "Re-Render", fontWeight = FontWeight.Bold)
-                }
+                    ElasticClayButton(
+                        onClick = { viewModel.exportActiveVideoToGallery() },
+                        containerColor = ForgeColors.EmeraldOk,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Rounded.Download, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Save MP4", fontWeight = FontWeight.Bold, fontSize = 13.sp, maxLines = 1)
+                    }
 
-                ElasticGlassOutlinedButton(
-                    onClick = { viewModel.exportActiveVideoToGallery() },
-                    enabled = activeVideoFile != null,
-                    accentColor = ForgeColors.EmeraldOk,
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Icon(Icons.Rounded.Download, null, tint = ForgeColors.EmeraldOk, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(5.dp))
-                    Text("Save MP4", fontSize = 12.sp)
+                    ElasticGlassOutlinedButton(
+                        onClick = {
+                            viewModel.createShareVideoIntent()?.let { intent ->
+                                context.startActivity(android.content.Intent.createChooser(intent, "Share Forge Video"))
+                            } ?: viewModel.showMessage("Render video first to share.")
+                        },
+                        accentColor = ForgeColors.ElectricCyan,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Rounded.Share, "Share", tint = ForgeColors.ElectricCyan, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Share", fontSize = 13.sp, maxLines = 1)
+                    }
                 }
-
-                ElasticGlassOutlinedButton(
-                    onClick = {
-                        viewModel.createShareVideoIntent()?.let { intent ->
-                            context.startActivity(android.content.Intent.createChooser(intent, "Share Forge Video"))
-                        } ?: viewModel.showMessage("Render forge_final.mp4 first to share.")
-                    },
-                    enabled = activeVideoFile != null,
-                    accentColor = ForgeColors.ElectricCyan
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Icon(Icons.Rounded.Share, "Share", tint = ForgeColors.ElectricCyan, modifier = Modifier.size(16.dp))
+                    ElasticGlassOutlinedButton(
+                        onClick = { viewModel.launchFullCloudPipeline("") },
+                        enabled = !isRenderActive,
+                        accentColor = ForgeColors.MoltenOrange,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Rounded.RocketLaunch, null, tint = ForgeColors.MoltenOrange, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Re-Render", fontSize = 12.sp, maxLines = 1)
+                    }
+
+                    ElasticGlassOutlinedButton(
+                        onClick = { showDeleteConfirm = true },
+                        accentColor = ForgeColors.RoseError,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Rounded.Delete, null, tint = ForgeColors.RoseError, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Delete Project", color = ForgeColors.RoseError, fontSize = 12.sp, maxLines = 1)
+                    }
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    ElasticClayButton(
+                        onClick = { viewModel.launchFullCloudPipeline("") },
+                        enabled = !isRenderActive,
+                        containerColor = ForgeColors.MoltenOrange,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Rounded.RocketLaunch, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = if (isRenderActive) "Rendering..." else "Render Video",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                            maxLines = 1
+                        )
+                    }
+
+                    if (isCompleted || isFailed || project.lastPrompt.isNotBlank()) {
+                        ElasticGlassOutlinedButton(
+                            onClick = { showDeleteConfirm = true },
+                            accentColor = ForgeColors.RoseError,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Rounded.Delete, null, tint = ForgeColors.RoseError, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Delete Project", color = ForgeColors.RoseError, fontSize = 12.sp, maxLines = 1)
+                        }
+                    }
                 }
             }
         }
 
-        // 5. NLE Scene Timeline
+        // 5. Scene Timeline
         item {
-            ClayGlassCard(cornerRadius = 20.dp, contentPadding = PaddingValues(13.dp)) {
+            ClayGlassCard(cornerRadius = 18.dp, contentPadding = PaddingValues(14.dp)) {
                 Text(
-                    text = "NLE TIMELINE TRACKS",
-                    color = ForgeColors.TextMuted,
-                    fontSize = 10.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold
+                    text = "Scene Timeline",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = ForgeColors.TextPrimary
                 )
-                Spacer(Modifier.height(8.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                Spacer(Modifier.height(10.dp))
+
+                val scenes = storyboard?.scenes.orEmpty()
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    val scenes = storyboard?.scenes.orEmpty()
-                    scenes.forEach { scene ->
-                        val weight = ((scene.endFrame - scene.startFrame).coerceAtLeast(1)).toFloat()
+                    itemsIndexed(scenes, key = { idx, scene -> "${scene.id}_$idx" }) { _, scene ->
                         val accent = parseHexColor(scene.accentHex, ForgeColors.MoltenOrange)
                         Surface(
                             onClick = {
@@ -523,20 +673,21 @@ private fun MonitorAndPlayerContent(
                                 showCloudPlayer = false
                                 currentFrame = scene.startFrame
                             },
-                            color = accent.copy(alpha = 0.2f),
+                            color = accent.copy(alpha = 0.16f),
                             shape = RoundedCornerShape(10.dp),
-                            border = BorderStroke(1.dp, accent.copy(alpha = 0.55f)),
-                            modifier = Modifier.weight(weight)
+                            border = BorderStroke(1.dp, accent.copy(alpha = 0.45f)),
+                            modifier = Modifier.width(120.dp)
                         ) {
-                            Column(modifier = Modifier.padding(8.dp)) {
+                            Column(modifier = Modifier.padding(10.dp)) {
                                 Text(
                                     text = scene.title,
                                     color = ForgeColors.TextPrimary,
-                                    fontSize = 11.sp,
+                                    fontSize = 12.sp,
                                     fontWeight = FontWeight.Bold,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
+                                Spacer(Modifier.height(2.dp))
                                 Text(
                                     text = "${scene.startFrame}-${scene.endFrame}f",
                                     color = ForgeColors.TextSecondary,
@@ -549,7 +700,7 @@ private fun MonitorAndPlayerContent(
                 }
 
                 if (project.ffmpegPipeline.subtitles.isNotEmpty()) {
-                    Spacer(Modifier.height(8.dp))
+                    Spacer(Modifier.height(10.dp))
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -560,7 +711,7 @@ private fun MonitorAndPlayerContent(
                             Surface(
                                 color = ForgeColors.CyanSoft,
                                 shape = RoundedCornerShape(8.dp),
-                                border = BorderStroke(1.dp, ForgeColors.ElectricCyan.copy(alpha = 0.4f))
+                                border = BorderStroke(1.dp, ForgeColors.ElectricCyan.copy(alpha = 0.35f))
                             ) {
                                 Row(
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
@@ -576,6 +727,33 @@ private fun MonitorAndPlayerContent(
                 }
             }
         }
+    }
+
+    if (showDeleteConfirm) {
+        AlertDialog(
+            onDismissRequest = { showDeleteConfirm = false },
+            containerColor = ForgeColors.SurfaceClay,
+            title = { Text("Delete Completed Project?", color = ForgeColors.TextPrimary) },
+            text = {
+                Text(
+                    text = "This removes \"${project.name}\" and its saved video and QA frames from this device.",
+                    color = ForgeColors.TextSecondary
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showDeleteConfirm = false
+                    viewModel.deleteProject(project.id)
+                }) {
+                    Text("Delete", color = ForgeColors.RoseError, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteConfirm = false }) {
+                    Text("Cancel", color = ForgeColors.TextSecondary)
+                }
+            }
+        )
     }
 }
 
@@ -650,13 +828,13 @@ private fun StoryboardPreviewCanvas(
             modifier = frameModifier
                 .clip(RoundedCornerShape(14.dp))
                 .background(bg)
-                .border(1.dp, accent.copy(alpha = 0.55f), RoundedCornerShape(14.dp))
+                .border(1.dp, accent.copy(alpha = 0.5f), RoundedCornerShape(14.dp))
         ) {
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val pulse = 1f + sin(currentFrame * 0.14f) * 0.1f
                 drawCircle(
                     brush = Brush.radialGradient(
-                        colors = listOf(accent.copy(alpha = 0.36f), Color.Transparent),
+                        colors = listOf(accent.copy(alpha = 0.34f), Color.Transparent),
                         center = Offset(size.width * 0.5f, size.height * 0.42f),
                         radius = size.minDimension * 0.55f * pulse
                     ),

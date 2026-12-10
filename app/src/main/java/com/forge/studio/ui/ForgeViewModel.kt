@@ -19,6 +19,7 @@ import com.forge.studio.data.templates.BuiltInSkills
 import com.forge.studio.data.templates.CloudEngineTemplates
 import com.forge.studio.domain.engine.AgentRunCallbacks
 import com.forge.studio.domain.engine.DiffGenerator
+import com.forge.studio.domain.engine.ProjectLifecycle
 import com.forge.studio.domain.engine.ValidationReport
 import com.forge.studio.domain.engine.VideoAgentOrchestrator
 import com.forge.studio.domain.engine.WorkspaceValidator
@@ -57,15 +58,17 @@ import java.util.UUID
 
 enum class ForgeTab(val label: String) {
     DIRECTOR("Director"),
-    VAULT("Vault"),
     MONITOR("Studio"),
-    ENGINE("Engine")
+    PROJECTS("Projects"),
+    VAULT("Vault"),
+    ENGINE("Settings")
 }
 
 data class ForgeUiState(
     val projects: List<ForgeProject> = emptyList(),
     val activeProjectId: String = "",
     val activeTab: ForgeTab = ForgeTab.DIRECTOR,
+    val openStudioCodeTabRequest: Int = 0,
     val skills: List<AgentSkillPack> = emptyList(),
     val brandKits: List<BrandKit> = emptyList(),
     val activeBrandKitId: String = "forge-obsidian",
@@ -124,6 +127,7 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
         val loadedSkills = skillVaultRepo.loadSkills()
         val loadedBrands = skillVaultRepo.loadBrandKits()
         val firstProj = loadedProjects.first()
+        val (initialPhase, initialStatus) = ProjectLifecycle.deriveAgentPhaseForProject(firstProj)
 
         _uiState.value = ForgeUiState(
             projects = loadedProjects,
@@ -131,6 +135,8 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
             skills = loadedSkills,
             brandKits = loadedBrands,
             activeBrandKitId = loadedBrands.first().id,
+            agentPhase = initialPhase,
+            agentStatusMessage = initialStatus,
             selectedCodeFilePath = firstProj.files.firstOrNull { it.path == "src/MainVideo.tsx" }?.path
                 ?: firstProj.files.firstOrNull()?.path.orEmpty()
         )
@@ -336,13 +342,59 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
     // Project & Director Controls
     // -----------------------------------------------------------------------
     fun selectProject(projectId: String) {
+        val currentState = _uiState.value
+        if (currentState.activeProjectId != projectId &&
+            (activeAgentJob?.isActive == true || currentState.isDispatchingRender)
+        ) {
+            showMessage("Wait for the current reel render to finish before switching projects.")
+            return
+        }
         _uiState.update { state ->
             val target = state.projects.firstOrNull { it.id == projectId } ?: return@update state
+            val (phase, status) = if (state.activeProjectId == projectId &&
+                (activeAgentJob?.isActive == true || state.isDispatchingRender)
+            ) {
+                state.agentPhase to state.agentStatusMessage
+            } else {
+                ProjectLifecycle.deriveAgentPhaseForProject(target)
+            }
             state.copy(
                 activeProjectId = projectId,
+                agentPhase = phase,
+                agentStatusMessage = status,
                 selectedCodeFilePath = target.files.firstOrNull { it.path == "src/MainVideo.tsx" }?.path
                     ?: target.files.firstOrNull()?.path.orEmpty(),
                 validationReport = null
+            )
+        }
+    }
+
+    fun openProjectInTab(projectId: String, tab: ForgeTab) {
+        val currentState = _uiState.value
+        if (currentState.activeProjectId != projectId &&
+            (activeAgentJob?.isActive == true || currentState.isDispatchingRender)
+        ) {
+            showMessage("Wait for the current reel render to finish before switching projects.")
+            return
+        }
+        selectProject(projectId)
+        selectTab(tab)
+    }
+
+    fun openProjectFileInCodeEditor(projectId: String, filePath: String) {
+        val currentState = _uiState.value
+        if (currentState.activeProjectId != projectId &&
+            (activeAgentJob?.isActive == true || currentState.isDispatchingRender)
+        ) {
+            showMessage("Wait for the current reel render to finish before switching projects.")
+            return
+        }
+        selectProject(projectId)
+        _uiState.update { state ->
+            state.copy(
+                selectedCodeFilePath = filePath,
+                activeTab = ForgeTab.MONITOR,
+                openStudioCodeTabRequest = state.openStudioCodeTabRequest + 1
             )
         }
     }
@@ -353,7 +405,11 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
         durationSec: Int = 20,
         renderMode: RenderMode = RenderMode.REMOTION_THEN_FFMPEG
     ) {
-        val cleanName = name.trim().ifBlank { "Untitled Video" }
+        if (activeAgentJob?.isActive == true || _uiState.value.isDispatchingRender) {
+            showMessage("Wait for the current reel render to finish first.")
+            return
+        }
+        val cleanName = name.trim().ifBlank { "New Reel" }
         val newProj = CloudEngineTemplates.createStarterProject(
             name = cleanName,
             aspectRatio = aspectRatio,
@@ -365,6 +421,8 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
             state.copy(
                 projects = listOf(newProj) + state.projects,
                 activeProjectId = newProj.id,
+                agentPhase = AgentPhase.IDLE,
+                agentStatusMessage = "Ready",
                 selectedCodeFilePath = "src/MainVideo.tsx",
                 validationReport = null,
                 snackbarMessage = "Created project '$cleanName'"
@@ -374,15 +432,46 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
 
     fun deleteProject(projectId: String) {
         val state = _uiState.value
-        if (state.projects.size <= 1) {
-            showMessage("At least one project workspace must remain.")
-            return
+        val target = state.projects.firstOrNull { it.id == projectId } ?: return
+        val deletingActive = state.activeProjectId == projectId
+        if (deletingActive && (activeAgentJob?.isActive == true || state.isDispatchingRender)) {
+            activeAgentJob?.cancel()
+            activeAgentJob = null
+            orchestrator.resolvePendingApproval(false)
         }
-        projectStore.deleteProject(projectId)
-        val remaining = state.projects.filterNot { it.id == projectId }
-        val nextActive = if (state.activeProjectId == projectId) remaining.first().id else state.activeProjectId
-        _uiState.update {
-            it.copy(projects = remaining, activeProjectId = nextActive, snackbarMessage = "Deleted project")
+
+        projectStore.deleteProject(target)
+        val outcome = ProjectLifecycle.deleteProjectFromList(
+            projects = state.projects,
+            activeProjectId = state.activeProjectId,
+            deleteId = projectId
+        )
+        if (outcome.createdFallbackStarter) {
+            projectStore.saveProject(outcome.nextActiveProject)
+        }
+
+        _uiState.update { current ->
+            val nextActive = outcome.nextActiveProject
+            val (nextPhase, nextStatus) = if (deletingActive) {
+                ProjectLifecycle.deriveAgentPhaseForProject(nextActive)
+            } else {
+                current.agentPhase to current.agentStatusMessage
+            }
+            current.copy(
+                projects = outcome.remainingProjects,
+                activeProjectId = nextActive.id,
+                agentPhase = nextPhase,
+                agentStatusMessage = nextStatus,
+                isDispatchingRender = if (deletingActive) false else current.isDispatchingRender,
+                selectedCodeFilePath = if (deletingActive) {
+                    nextActive.files.firstOrNull { it.path == "src/MainVideo.tsx" }?.path
+                        ?: nextActive.files.firstOrNull()?.path.orEmpty()
+                } else {
+                    current.selectedCodeFilePath
+                },
+                validationReport = if (deletingActive) null else current.validationReport,
+                snackbarMessage = "Deleted '${target.name}'"
+            )
         }
     }
 
@@ -462,6 +551,47 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
     // -----------------------------------------------------------------------
     // Autonomous Agent & 5-Stage Cloud Pipeline Launch
     // -----------------------------------------------------------------------
+    private fun prepareProjectForNewPrompt(prompt: String, preserveWorkspace: Boolean): ForgeProject {
+        val state = _uiState.value
+        val current = state.activeProject
+        val cleanPrompt = prompt.trim()
+
+        if (!preserveWorkspace && cleanPrompt.isNotBlank() &&
+            ProjectLifecycle.isReelCompletedOrFailed(current, state.agentPhase)
+        ) {
+            val freshProj = ProjectLifecycle.createProjectFromCurrentSpecs(current, cleanPrompt)
+            projectStore.saveProject(freshProj)
+            _uiState.update { currentUi ->
+                currentUi.copy(
+                    projects = listOf(freshProj) + currentUi.projects,
+                    activeProjectId = freshProj.id,
+                    agentPhase = AgentPhase.IDLE,
+                    agentStatusMessage = "Ready",
+                    selectedCodeFilePath = freshProj.files.firstOrNull { it.path == "src/MainVideo.tsx" }?.path
+                        ?: freshProj.files.firstOrNull()?.path.orEmpty(),
+                    validationReport = null
+                )
+            }
+            return freshProj
+        }
+
+        if (!preserveWorkspace && cleanPrompt.isNotBlank()) {
+            var updated = current
+            if (ProjectLifecycle.shouldAutoRenameStarter(updated)) {
+                updated = updated.copy(name = ProjectLifecycle.deriveProjectTitleFromPrompt(cleanPrompt))
+            }
+            if (!updated.activeVideoPath.isNullOrBlank()) {
+                updated = updated.copy(activeVideoPath = null)
+            }
+            if (updated != current) {
+                saveAndUpdateProject(updated)
+            }
+            return updated
+        }
+
+        return current
+    }
+
     fun submitAgentPrompt(prompt: String) {
         val trimmed = prompt.trim()
         if (trimmed.isBlank()) return
@@ -471,8 +601,9 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
+        val targetProject = prepareProjectForNewPrompt(prompt = trimmed, preserveWorkspace = false)
         val armedSkillsSummary = state.skills.filter { it.enabled }.joinToString(", ") { it.slug }
-        val directorContextNote = "[Armed Skills: $armedSkillsSummary | BrandKit: ${state.activeBrandKit.name} (${state.activeBrandKit.primaryHex}/${state.activeBrandKit.accentHex}) | Mode: ${state.activeProject.directorMode.label} | Voice: ${state.activeProject.voiceId}]"
+        val directorContextNote = "[Armed Skills: $armedSkillsSummary | BrandKit: ${state.activeBrandKit.name} (${state.activeBrandKit.primaryHex}/${state.activeBrandKit.accentHex}) | Mode: ${targetProject.directorMode.label} | Voice: ${targetProject.voiceId}]"
 
         activeAgentJob = viewModelScope.launch {
             var fallbackTriggered = false
@@ -488,7 +619,7 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
                 val gh = state.engineSettings.toGitHubConfig()
 
                 val finalProject = orchestrator.runAutonomousPipeline(
-                    initialProject = state.activeProject,
+                    initialProject = targetProject,
                     userPrompt = trimmed,
                     aiConfig = aiConfigResolved,
                     gitHubConfig = gh,
@@ -525,7 +656,7 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
                     _uiState.update {
                         it.copy(
                             snackbarMessage = if (latestPhase == AgentPhase.COMPLETED) {
-                                "5-Stage Cloud Pipeline complete! forge_final.mp4 loaded."
+                                "5-Stage Cloud Pipeline complete! Video ready in Studio."
                             } else {
                                 "Cloud fallback failed: ${it.agentStatusMessage.take(100)}"
                             }
@@ -549,13 +680,13 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
         }
         val gh = state.engineSettings.toGitHubConfig()
         if (!gh.isConfigured()) {
-            showMessage("Configure GitHub Token & Username in Engine tab first.")
+            showMessage("Add your GitHub Token & Username in Settings first.")
             selectTab(ForgeTab.ENGINE)
             return
         }
 
-        val proj = state.activeProject
         val explicitInput = topicInput.trim()
+        val proj = prepareProjectForNewPrompt(prompt = explicitInput, preserveWorkspace = preserveWorkspace)
         val topic = explicitInput
             .ifBlank { proj.lastPrompt.trim() }
             .ifBlank { proj.messages.lastOrNull { it.role == MessageRole.USER }?.content?.trim().orEmpty() }
@@ -568,7 +699,11 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             proj.messages
         }
-        val updatedProj = proj.copy(lastPrompt = topic, messages = updatedMessages)
+        val updatedProj = proj.copy(
+            lastPrompt = topic,
+            messages = updatedMessages,
+            activeVideoPath = if (explicitInput.isNotBlank() && !preserveWorkspace) null else proj.activeVideoPath
+        )
         saveAndUpdateProject(updatedProj)
 
         val jobId = "fg_${System.currentTimeMillis().toString().takeLast(7)}_${UUID.randomUUID().toString().take(4)}"
@@ -794,7 +929,7 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
             maybeSyncEngineGeminiToAiConfig(settings)
             if (showSavedSnackbar) {
                 _uiState.update {
-                    it.copy(snackbarMessage = "Saved Engine Settings to DataStore")
+                    it.copy(snackbarMessage = "Settings saved")
                 }
             }
         }

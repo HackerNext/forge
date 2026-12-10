@@ -2,6 +2,7 @@ package com.forge.studio.ui.screens
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -15,29 +16,25 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Build
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.CloudDone
-import androidx.compose.material.icons.rounded.CloudUpload
-import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Key
-import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.MenuBook
 import androidx.compose.material.icons.rounded.Save
-import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Visibility
-import androidx.compose.material3.AlertDialog
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -46,14 +43,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.forge.studio.data.remote.github.GitHubActionsClient
 import com.forge.studio.data.remote.llm.GeminiLlmClient
-import com.forge.studio.domain.model.CloudRunStatus
 import com.forge.studio.domain.model.LlmProvider
 import com.forge.studio.ui.ForgeUiState
 import com.forge.studio.ui.ForgeViewModel
@@ -69,107 +65,104 @@ import com.forge.studio.ui.theme.ForgeColors
 fun CloudEngineScreen(
     uiState: ForgeUiState,
     viewModel: ForgeViewModel,
+    onOpenTutorial: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var engineDraft by remember(uiState.engineSettings) { mutableStateOf(uiState.engineSettings) }
     var aiDraft by remember(uiState.aiConfig) { mutableStateOf(uiState.aiConfig) }
+    var showGithubToken by remember { mutableStateOf(false) }
+    var showGeminiKey by remember { mutableStateOf(false) }
+    var showAiKey by remember { mutableStateOf(false) }
+
+    val connected = engineDraft.isGitHubReady()
 
     LazyColumn(
         modifier = modifier
             .fillMaxSize()
             .background(Color.Transparent),
         contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+        verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        // Section 1: GitHub Cloud Engine (Jetpack DataStore + One-Tap Bootstrap/Sync)
         item {
             SectionHeader(
-                title = "Forge Cloud Engine (DataStore)",
-                subtitle = "GitHub repository `forge-render-engine` + optional Pexels/ElevenLabs/fal.ai keys"
+                title = "Settings",
+                subtitle = if (connected) {
+                    "${engineDraft.githubUsername}/${engineDraft.repoName}"
+                } else {
+                    "Connect GitHub and API keys"
+                },
+                trailing = {
+                    StatusBadge(
+                        label = if (connected) "Connected" else "Setup Needed",
+                        color = if (connected) ForgeColors.EmeraldOk else ForgeColors.AmberWarn,
+                        showDot = true
+                    )
+                }
             )
-            Spacer(Modifier.height(8.dp))
+        }
+
+        // 1. GitHub Cloud Engine
+        item {
             ClayGlassCard(
-                cornerRadius = 24.dp,
+                cornerRadius = 18.dp,
                 highlightColor = ForgeColors.MoltenOrange,
-                contentPadding = PaddingValues(14.dp)
+                contentPadding = PaddingValues(16.dp)
             ) {
+                Text(
+                    text = "GitHub Cloud",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = ForgeColors.TextPrimary
+                )
+                Spacer(Modifier.height(12.dp))
+
                 OutlinedTextField(
                     value = engineDraft.githubToken,
                     onValueChange = { engineDraft = engineDraft.copy(githubToken = it.trim()) },
-                    label = { Text("GitHub Token (repo + workflow scopes)") },
-                    leadingIcon = { Icon(Icons.Rounded.Key, null, tint = ForgeColors.MoltenOrange) },
-                    visualTransformation = PasswordVisualTransformation(),
+                    label = { Text("GitHub Token") },
+                    leadingIcon = {
+                        Icon(Icons.Rounded.Key, null, tint = ForgeColors.MoltenOrange, modifier = Modifier.size(18.dp))
+                    },
+                    trailingIcon = {
+                        IconButton(onClick = { showGithubToken = !showGithubToken }) {
+                            Icon(
+                                imageVector = if (showGithubToken) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                contentDescription = if (showGithubToken) "Hide token" else "Show token",
+                                tint = ForgeColors.TextMuted,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    },
+                    visualTransformation = if (showGithubToken) VisualTransformation.None else PasswordVisualTransformation(),
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
-                    colors = fieldColors()
+                    shape = RoundedCornerShape(12.dp),
+                    colors = settingsFieldColors()
                 )
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(10.dp))
 
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedTextField(
                         value = engineDraft.githubUsername,
                         onValueChange = { engineDraft = engineDraft.copy(githubUsername = it.trim()) },
-                        label = { Text("GitHub Username") },
+                        label = { Text("Username") },
                         singleLine = true,
                         modifier = Modifier.weight(1f),
-                        colors = fieldColors()
+                        shape = RoundedCornerShape(12.dp),
+                        colors = settingsFieldColors()
                     )
                     OutlinedTextField(
                         value = engineDraft.repoName,
                         onValueChange = { engineDraft = engineDraft.copy(repoName = it.trim()) },
-                        label = { Text("Engine Repo") },
+                        label = { Text("Repository") },
                         singleLine = true,
                         modifier = Modifier.weight(1f),
-                        colors = fieldColors()
+                        shape = RoundedCornerShape(12.dp),
+                        colors = settingsFieldColors()
                     )
                 }
-                Spacer(Modifier.height(8.dp))
-
-                OutlinedTextField(
-                    value = engineDraft.geminiApiKey,
-                    onValueChange = { engineDraft = engineDraft.copy(geminiApiKey = it.trim()) },
-                    label = { Text("Gemini API Key (Multimodal Vision + Codegen + QA)") },
-                    visualTransformation = PasswordVisualTransformation(),
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = fieldColors()
-                )
-                Spacer(Modifier.height(8.dp))
-
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = engineDraft.pexelsApiKey,
-                        onValueChange = { engineDraft = engineDraft.copy(pexelsApiKey = it.trim()) },
-                        label = { Text("Pexels Key (Optional)") },
-                        visualTransformation = PasswordVisualTransformation(),
-                        singleLine = true,
-                        modifier = Modifier.weight(1f),
-                        colors = fieldColors()
-                    )
-                    OutlinedTextField(
-                        value = engineDraft.elevenLabsApiKey,
-                        onValueChange = { engineDraft = engineDraft.copy(elevenLabsApiKey = it.trim()) },
-                        label = { Text("ElevenLabs (Optional)") },
-                        visualTransformation = PasswordVisualTransformation(),
-                        singleLine = true,
-                        modifier = Modifier.weight(1f),
-                        colors = fieldColors()
-                    )
-                }
-                Spacer(Modifier.height(8.dp))
-
-                OutlinedTextField(
-                    value = engineDraft.falApiKey,
-                    onValueChange = { engineDraft = engineDraft.copy(falApiKey = it.trim()) },
-                    label = { Text("fal.ai Key for Veo/AI B-Roll (Optional)") },
-                    visualTransformation = PasswordVisualTransformation(),
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = fieldColors()
-                )
 
                 uiState.repoVerification?.let { info ->
-                    Spacer(Modifier.height(10.dp))
+                    Spacer(Modifier.height(12.dp))
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -179,41 +172,29 @@ fun CloudEngineScreen(
                         if (info.repoExists) {
                             StatusBadge(label = info.repoFullName, color = ForgeColors.EmeraldOk, showDot = true)
                             StatusBadge(
-                                label = if (info.hasRenderWorkflow) "forge-render.yml OK" else "Needs Sync",
-                                color = if (info.hasRenderWorkflow) ForgeColors.EmeraldOk else ForgeColors.AmberWarn
+                                label = if (info.hasRenderWorkflow && info.hasForgeAgentPy) "Engine Synced" else "Needs Sync",
+                                color = if (info.hasRenderWorkflow && info.hasForgeAgentPy) ForgeColors.EmeraldOk else ForgeColors.AmberWarn
                             )
+                            val secretCount = listOf("GEMINI_API_KEY", "PEXELS_API_KEY", "ELEVENLABS_API_KEY", "FAL_KEY")
+                                .count { it in info.armedSecretNames }
                             StatusBadge(
-                                label = if (info.hasForgeAgentPy) "forge_agent.py OK" else "Needs Sync",
-                                color = if (info.hasForgeAgentPy) ForgeColors.EmeraldOk else ForgeColors.AmberWarn
+                                label = "Secrets $secretCount/4",
+                                color = if (secretCount > 0) ForgeColors.ElectricCyan else ForgeColors.TextMuted
                             )
-                            listOf("GEMINI_API_KEY", "PEXELS_API_KEY", "ELEVENLABS_API_KEY", "FAL_KEY").forEach { sec ->
-                                val armed = sec in info.armedSecretNames
-                                StatusBadge(
-                                    label = if (armed) "Secret:$sec" else "Missing:$sec",
-                                    color = if (armed) ForgeColors.ElectricCyan else ForgeColors.TextMuted
-                                )
-                            }
                         } else {
                             val tokenLabel = if (info.authenticatedUser.isNotBlank()) {
-                                "Token Verified (@${info.authenticatedUser})"
+                                "Token OK (@${info.authenticatedUser})"
                             } else {
-                                "Token Verified"
+                                "Token OK"
                             }
                             StatusBadge(label = tokenLabel, color = ForgeColors.EmeraldOk, showDot = true)
-                            StatusBadge(
-                                label = "${info.repoFullName} (Not Bootstrapped)",
-                                color = ForgeColors.AmberWarn
-                            )
-                            StatusBadge(
-                                label = "Tap Bootstrap / Sync Engine",
-                                color = ForgeColors.ElectricCyan
-                            )
+                            StatusBadge(label = "Repo Not Created", color = ForgeColors.AmberWarn)
                         }
                     }
                 }
 
-                Spacer(Modifier.height(12.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Spacer(Modifier.height(14.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     ElasticGlassOutlinedButton(
                         onClick = { viewModel.saveAndVerifyGitHubRepo(engineDraft) },
                         enabled = !uiState.isVerifyingRepo,
@@ -225,8 +206,8 @@ fun CloudEngineScreen(
                         } else {
                             Icon(Icons.Rounded.CloudDone, null, tint = ForgeColors.ElectricCyan, modifier = Modifier.size(16.dp))
                         }
-                        Spacer(Modifier.width(5.dp))
-                        Text("Save & Verify", fontSize = 12.sp)
+                        Spacer(Modifier.width(6.dp))
+                        Text("Verify", fontSize = 13.sp, maxLines = 1)
                     }
 
                     ElasticClayButton(
@@ -240,32 +221,111 @@ fun CloudEngineScreen(
                         } else {
                             Icon(Icons.Rounded.Build, null, modifier = Modifier.size(16.dp))
                         }
-                        Spacer(Modifier.width(5.dp))
-                        Text("Bootstrap / Sync Engine", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        Spacer(Modifier.width(6.dp))
+                        Text("Sync Engine", fontWeight = FontWeight.Bold, fontSize = 13.sp, maxLines = 1)
                     }
                 }
-
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    text = "Bootstrap / Sync commits enabled skills to .agents/skills/ & .claude/skills/, forge_agent.py, Brand Kit, and .github/workflows/forge-render.yml.",
-                    color = ForgeColors.TextMuted,
-                    fontSize = 11.sp
-                )
             }
         }
 
-        // Section 2: On-Device AI Agent Brain
+        // 2. API Keys
         item {
-            SectionHeader(
-                title = "Local Agent Reasoning Provider",
-                subtitle = "Used in Director chat for live TSX diffs & interactive editing"
-            )
-            Spacer(Modifier.height(8.dp))
             ClayGlassCard(
-                cornerRadius = 22.dp,
-                highlightColor = ForgeColors.IndigoAccent,
-                contentPadding = PaddingValues(14.dp)
+                cornerRadius = 18.dp,
+                highlightColor = ForgeColors.ElectricCyan,
+                contentPadding = PaddingValues(16.dp)
             ) {
+                Text(
+                    text = "API Keys",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = ForgeColors.TextPrimary
+                )
+                Spacer(Modifier.height(12.dp))
+
+                OutlinedTextField(
+                    value = engineDraft.geminiApiKey,
+                    onValueChange = { engineDraft = engineDraft.copy(geminiApiKey = it.trim()) },
+                    label = { Text("Gemini API Key") },
+                    trailingIcon = {
+                        IconButton(onClick = { showGeminiKey = !showGeminiKey }) {
+                            Icon(
+                                imageVector = if (showGeminiKey) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                contentDescription = if (showGeminiKey) "Hide key" else "Show key",
+                                tint = ForgeColors.TextMuted,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    },
+                    visualTransformation = if (showGeminiKey) VisualTransformation.None else PasswordVisualTransformation(),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = settingsFieldColors()
+                )
+                Spacer(Modifier.height(10.dp))
+
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = engineDraft.pexelsApiKey,
+                        onValueChange = { engineDraft = engineDraft.copy(pexelsApiKey = it.trim()) },
+                        label = { Text("Pexels (Optional)") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = settingsFieldColors()
+                    )
+                    OutlinedTextField(
+                        value = engineDraft.elevenLabsApiKey,
+                        onValueChange = { engineDraft = engineDraft.copy(elevenLabsApiKey = it.trim()) },
+                        label = { Text("ElevenLabs (Optional)") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = settingsFieldColors()
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+
+                OutlinedTextField(
+                    value = engineDraft.falApiKey,
+                    onValueChange = { engineDraft = engineDraft.copy(falApiKey = it.trim()) },
+                    label = { Text("fal.ai (Optional)") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = settingsFieldColors()
+                )
+                Spacer(Modifier.height(14.dp))
+
+                ElasticClayButton(
+                    onClick = { viewModel.saveEngineSettings(engineDraft) },
+                    containerColor = ForgeColors.ElectricCyan,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Rounded.Save, null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Save Keys", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                }
+            }
+        }
+
+        // 3. Director Model
+        item {
+            ClayGlassCard(
+                cornerRadius = 18.dp,
+                highlightColor = ForgeColors.IndigoAccent,
+                contentPadding = PaddingValues(16.dp)
+            ) {
+                Text(
+                    text = "Director Model",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = ForgeColors.TextPrimary
+                )
+                Spacer(Modifier.height(10.dp))
+
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -274,7 +334,7 @@ fun CloudEngineScreen(
                 ) {
                     LlmProvider.entries.forEach { provider ->
                         ElasticClayChip(
-                            label = provider.displayName,
+                            label = providerShortLabel(provider),
                             selected = aiDraft.provider == provider,
                             accentColor = ForgeColors.IndigoAccent,
                             onClick = { aiDraft = aiDraft.copy(provider = provider, model = provider.defaultModel) }
@@ -302,16 +362,18 @@ fun CloudEngineScreen(
                             }
                         }
                     }
+
                     Spacer(Modifier.height(10.dp))
                     OutlinedTextField(
                         value = aiDraft.model,
                         onValueChange = { aiDraft = aiDraft.copy(model = it) },
-                        label = { Text("Model ID") },
+                        label = { Text("Model") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
-                        colors = fieldColors()
+                        shape = RoundedCornerShape(12.dp),
+                        colors = settingsFieldColors()
                     )
-                    Spacer(Modifier.height(8.dp))
+                    Spacer(Modifier.height(10.dp))
 
                     val keyVal = when (aiDraft.provider) {
                         LlmProvider.ANTHROPIC -> aiDraft.anthropicApiKey
@@ -335,148 +397,101 @@ fun CloudEngineScreen(
                                     aiDraft.geminiApiKey.isBlank() &&
                                     engineDraft.geminiApiKey.isNotBlank()
                                 ) {
-                                    "Gemini API Key (Optional — using Cloud Engine key)"
+                                    "API Key (Using Gemini key above)"
                                 } else {
-                                    "${aiDraft.provider.displayName} API Key"
-                                }
+                                    "API Key"
+                                },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         },
-                        visualTransformation = PasswordVisualTransformation(),
+                        trailingIcon = {
+                            IconButton(onClick = { showAiKey = !showAiKey }) {
+                                Icon(
+                                    imageVector = if (showAiKey) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                    contentDescription = if (showAiKey) "Hide key" else "Show key",
+                                    tint = ForgeColors.TextMuted,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        },
+                        visualTransformation = if (showAiKey) VisualTransformation.None else PasswordVisualTransformation(),
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
-                        colors = fieldColors()
+                        shape = RoundedCornerShape(12.dp),
+                        colors = settingsFieldColors()
                     )
                 }
 
-                Spacer(Modifier.height(10.dp))
-                ElasticClayButton(
+                Spacer(Modifier.height(14.dp))
+                ElasticGlassOutlinedButton(
                     onClick = { viewModel.saveAiConfig(aiDraft) },
-                    containerColor = ForgeColors.ElectricCyan,
+                    accentColor = ForgeColors.IndigoAccent,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Icon(Icons.Rounded.Save, null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Save Agent Provider", fontWeight = FontWeight.Bold)
+                    Text("Save Model", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
                 }
             }
         }
 
-        // Section 3: Remote GitHub Actions Queue
+        // 4. App Tutorial
         item {
-            SectionHeader(
-                title = "GitHub Actions Render History",
-                subtitle = "Monitor remote runs, download forge_final.mp4, or cancel active jobs",
-                trailing = {
-                    IconButton(onClick = { viewModel.refreshRemoteRuns() }) {
-                        Icon(Icons.Rounded.Refresh, "Refresh", tint = ForgeColors.ElectricCyan)
-                    }
-                }
-            )
-        }
-
-        if (uiState.remoteRuns.isNotEmpty()) {
-            items(uiState.remoteRuns, key = { it.id }) { run ->
-                val mapped = GitHubActionsClient.mapRunStatus(run.status, run.conclusion)
-                val color = when (mapped) {
-                    CloudRunStatus.COMPLETED_SUCCESS -> ForgeColors.EmeraldOk
-                    CloudRunStatus.COMPLETED_FAILURE -> ForgeColors.RoseError
-                    CloudRunStatus.IN_PROGRESS -> ForgeColors.MoltenOrange
-                    else -> ForgeColors.AmberWarn
-                }
-                ClayGlassCard(
-                    cornerRadius = 18.dp,
-                    highlightColor = color,
-                    contentPadding = PaddingValues(12.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Run #${run.id}",
-                                color = ForgeColors.TextPrimary,
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 13.sp
-                            )
-                            Text(text = run.createdAt, color = ForgeColors.TextMuted, fontSize = 11.sp)
-                        }
-                        StatusBadge(label = mapped.name, color = color)
-                        IconButton(onClick = { viewModel.loadRunLogs(run.id) }) {
-                            Icon(Icons.Rounded.Visibility, "Logs", tint = ForgeColors.ElectricCyan)
-                        }
-                        if (mapped == CloudRunStatus.COMPLETED_SUCCESS) {
-                            IconButton(onClick = { viewModel.downloadRunArtifactManually(run.id) }) {
-                                Icon(Icons.Rounded.Download, "Download", tint = ForgeColors.EmeraldOk)
-                            }
-                        } else if (mapped == CloudRunStatus.IN_PROGRESS || mapped == CloudRunStatus.QUEUED) {
-                            IconButton(onClick = { viewModel.cancelRemoteRun(run.id) }) {
-                                Icon(Icons.Rounded.Stop, "Cancel", tint = ForgeColors.RoseError)
-                            }
-                        }
-                    }
-                }
-            }
-        } else {
-            item {
-                ClayGlassCard(cornerRadius = 18.dp, contentPadding = PaddingValues(14.dp)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Icon(Icons.Rounded.CloudUpload, null, tint = ForgeColors.TextMuted)
-                        Text(
-                            text = "No workflow runs recorded yet on ${engineDraft.repoName}.",
-                            color = ForgeColors.TextSecondary,
-                            fontSize = 13.sp
-                        )
-                    }
-                }
-            }
-        }
-    }
-
-    if (uiState.activeLogTitle != null) {
-        AlertDialog(
-            onDismissRequest = { viewModel.closeLogViewer() },
-            containerColor = ForgeColors.SurfaceDark,
-            title = {
-                Text(
-                    text = uiState.activeLogTitle,
-                    color = ForgeColors.TextPrimary,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 15.sp
-                )
-            },
-            text = {
-                Column(
+            Surface(
+                color = ForgeColors.SurfaceClay,
+                shape = RoundedCornerShape(16.dp),
+                border = BorderStroke(1.dp, ForgeColors.BorderSubtle.copy(alpha = 0.7f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onOpenTutorial)
+            ) {
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(380.dp)
-                        .verticalScroll(rememberScrollState())
-                        .horizontalScroll(rememberScrollState())
+                        .padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    Text(
-                        text = uiState.activeLogContent.orEmpty(),
-                        color = ForgeColors.TextSecondary,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 11.sp
+                    Icon(
+                        Icons.Rounded.MenuBook,
+                        contentDescription = null,
+                        tint = ForgeColors.ElectricCyan,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "App Guide & Vault Tutorial",
+                            color = ForgeColors.TextPrimary,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 14.sp
+                        )
+                        Text(
+                            text = "Plain-English walkthrough",
+                            color = ForgeColors.TextSecondary,
+                            fontSize = 12.sp
+                        )
+                    }
+                    Icon(
+                        Icons.Rounded.ChevronRight,
+                        contentDescription = null,
+                        tint = ForgeColors.TextMuted
                     )
                 }
-            },
-            confirmButton = {
-                TextButton(onClick = { viewModel.closeLogViewer() }) {
-                    Text("Close", color = ForgeColors.MoltenOrange)
-                }
             }
-        )
+        }
     }
 }
 
+private fun providerShortLabel(provider: LlmProvider): String = when (provider) {
+    LlmProvider.DEMO -> "Demo"
+    LlmProvider.ANTHROPIC -> "Claude"
+    LlmProvider.GEMINI -> "Gemini"
+    LlmProvider.OPENAI -> "OpenAI"
+}
+
 @Composable
-private fun fieldColors() = OutlinedTextFieldDefaults.colors(
+private fun settingsFieldColors() = OutlinedTextFieldDefaults.colors(
     focusedBorderColor = ForgeColors.MoltenOrange,
     unfocusedBorderColor = ForgeColors.BorderSubtle,
     focusedTextColor = ForgeColors.TextPrimary,

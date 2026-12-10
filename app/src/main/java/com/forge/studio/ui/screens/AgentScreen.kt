@@ -5,11 +5,9 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -37,19 +35,16 @@ import androidx.compose.material.icons.rounded.Error
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Image
-import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.RocketLaunch
 import androidx.compose.material.icons.rounded.Send
 import androidx.compose.material.icons.rounded.Stop
-import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.VideoFile
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -75,9 +70,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.forge.studio.data.templates.CloudEngineTemplates
+import com.forge.studio.domain.engine.ProjectLifecycle
 import com.forge.studio.domain.model.AgentMessage
 import com.forge.studio.domain.model.AgentPhase
 import com.forge.studio.domain.model.AttachmentKind
+import com.forge.studio.domain.model.CloudRunStatus
 import com.forge.studio.domain.model.DirectorMode
 import com.forge.studio.domain.model.MessageRole
 import com.forge.studio.domain.model.NeuralVoices
@@ -127,13 +124,14 @@ fun AgentScreen(
         AgentPhase.RENDERING_CLOUD,
         AgentPhase.SELF_HEALING
     )
+    val isCompletedOrFailed = ProjectLifecycle.isReelCompletedOrFailed(project, uiState.agentPhase)
+    val latestJob = project.renderJobs.firstOrNull()
 
     Column(
         modifier = modifier
             .fillMaxSize()
             .background(Color.Transparent)
     ) {
-        // Scrollable Director Controls + Execution Feed
         LazyColumn(
             state = listState,
             modifier = Modifier
@@ -142,86 +140,97 @@ fun AgentScreen(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // 1. Active Skills & Brand Kit Selector Bar
+            // 1. Compact Vault Context Strip (Brand Kit + Active Skills count)
             item {
-                ClayGlassCard(
-                    cornerRadius = 22.dp,
-                    highlightColor = ForgeColors.ElectricCyan,
-                    contentPadding = PaddingValues(14.dp)
+                val brandColor = parseHexColor(brandKit.primaryHex, ForgeColors.MoltenOrange)
+                Surface(
+                    onClick = { viewModel.selectTab(ForgeTab.VAULT) },
+                    color = ForgeColors.SurfaceClay,
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, ForgeColors.BorderSubtle.copy(alpha = 0.7f)),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "ARMED SKILLS & BRAND KIT",
-                            color = ForgeColors.TextSecondary,
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Text(
-                            text = "Manage in Vault →",
-                            color = ForgeColors.ElectricCyan,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.clickable { viewModel.selectTab(ForgeTab.VAULT) }
-                        )
-                    }
-                    Spacer(Modifier.height(8.dp))
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        val primaryColor = parseHexColor(brandKit.primaryHex, ForgeColors.MoltenOrange)
-                        ElasticClayChip(
-                            label = "Brand: ${brandKit.name}",
-                            selected = true,
-                            accentColor = primaryColor,
-                            leadingIcon = {
-                                Icon(
-                                    Icons.Rounded.Palette,
-                                    contentDescription = null,
-                                    tint = primaryColor,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                            },
-                            onClick = { viewModel.selectTab(ForgeTab.VAULT) }
-                        )
-                        armedSkills.forEach { skill ->
-                            StatusBadge(
-                                label = skill.slug,
-                                color = ForgeColors.EmeraldOk,
-                                showDot = true
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                Icons.Rounded.Palette,
+                                contentDescription = null,
+                                tint = brandColor,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = "${brandKit.name} · ${armedSkills.size} skill${if (armedSkills.size == 1) "" else "s"} active",
+                                color = ForgeColors.TextPrimary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
-                        if (armedSkills.isEmpty()) {
-                            StatusBadge(label = "No SKILL.md armed", color = ForgeColors.AmberWarn)
-                        }
+                        Text(
+                            text = "Vault →",
+                            color = ForgeColors.ElectricCyan,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
                     }
                 }
             }
 
-            // 2. Director Mode + Format & Neural Voice Deck
+            // 2. Notice when previous reel completed or failed
+            if (isCompletedOrFailed && !isRunning && !uiState.isDispatchingRender) {
+                item {
+                    val isFailed = uiState.agentPhase == AgentPhase.ERROR ||
+                        latestJob?.status == CloudRunStatus.COMPLETED_FAILURE ||
+                        latestJob?.status == CloudRunStatus.CANCELLED
+                    val noticeColor = if (isFailed) ForgeColors.AmberWarn else ForgeColors.EmeraldOk
+                    val noticeText = if (isFailed) {
+                        "Previous reel failed. Enter a new prompt below to start a new project."
+                    } else {
+                        "Previous reel completed. Enter a new prompt below to start a new project."
+                    }
+                    Surface(
+                        color = noticeColor.copy(alpha = 0.10f),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, noticeColor.copy(alpha = 0.35f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = noticeText,
+                            color = ForgeColors.TextPrimary,
+                            fontSize = 12.sp,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
+                        )
+                    }
+                }
+            }
+
+            // 3. Clean Reel Setup Card (No duplicate launch button)
             item {
                 ClayGlassCard(
-                    cornerRadius = 24.dp,
+                    cornerRadius = 18.dp,
                     highlightColor = ForgeColors.MoltenOrange,
                     contentPadding = PaddingValues(14.dp)
                 ) {
-                    // Mode Toggle
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         DirectorMode.entries.forEach { mode ->
                             val selected = project.directorMode == mode
+                            val label = if (mode == DirectorMode.AUTONOMOUS) "Autonomous" else "From Footage"
                             ElasticClayChip(
-                                label = mode.label,
+                                label = label,
                                 selected = selected,
                                 accentColor = if (mode == DirectorMode.AUTONOMOUS) ForgeColors.MoltenOrange else ForgeColors.ElectricCyan,
                                 modifier = Modifier.weight(1f),
@@ -236,13 +245,11 @@ fun AgentScreen(
                         color = ForgeColors.TextSecondary,
                         style = MaterialTheme.typography.bodySmall
                     )
-                    Spacer(Modifier.height(10.dp))
 
-                    // Aspect Ratio, FPS, Voice, Attach
+                    Spacer(Modifier.height(12.dp))
+                    // Row 1: Aspect ratios + FPS evenly aligned
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
+                        modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -251,23 +258,32 @@ fun AgentScreen(
                                 label = ar.label,
                                 selected = project.aspectRatio == ar,
                                 accentColor = ForgeColors.ElectricCyan,
+                                modifier = Modifier.weight(1f),
                                 onClick = { viewModel.updateProjectSpecs(aspectRatio = ar) }
                             )
                         }
-
                         ElasticClayChip(
                             label = "${project.fps} FPS",
                             selected = project.fps == 60,
                             accentColor = ForgeColors.IndigoAccent,
+                            modifier = Modifier.weight(1f),
                             onClick = {
                                 viewModel.updateProjectSpecs(fps = if (project.fps == 30) 60 else 30)
                             }
                         )
+                    }
 
+                    Spacer(Modifier.height(8.dp))
+                    // Row 2: Voice + Media Staging evenly aligned
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         val voiceOption = NeuralVoices.presets.firstOrNull { it.id == project.voiceId }
                         ElasticClayChip(
                             label = voiceOption?.displayName ?: project.voiceId,
-                            selected = true,
+                            selected = showVoicePicker,
                             accentColor = ForgeColors.VioletThink,
                             leadingIcon = {
                                 Icon(
@@ -277,11 +293,12 @@ fun AgentScreen(
                                     modifier = Modifier.size(14.dp)
                                 )
                             },
+                            modifier = Modifier.weight(1f),
                             onClick = { showVoicePicker = !showVoicePicker }
                         )
 
                         ElasticClayChip(
-                            label = if (project.directorMode == DirectorMode.AUTONOMOUS) "Add Ref Media" else "Stage Clips/Audio",
+                            label = if (project.directorMode == DirectorMode.AUTONOMOUS) "Ref Media" else "Add Clips",
                             selected = project.attachments.isNotEmpty(),
                             accentColor = ForgeColors.EmeraldOk,
                             leadingIcon = {
@@ -292,17 +309,21 @@ fun AgentScreen(
                                     modifier = Modifier.size(14.dp)
                                 )
                             },
+                            modifier = Modifier.weight(1f),
                             onClick = { mediaPicker.launch(arrayOf("video/*", "image/*", "audio/*")) }
                         )
                     }
 
                     AnimatedVisibility(visible = showVoicePicker) {
-                        Column(modifier = Modifier.padding(top = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Column(
+                            modifier = Modifier.padding(top = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
                             Text(
-                                text = "NEURAL VOICE ENGINE",
+                                text = "Voice",
                                 color = ForgeColors.TextMuted,
-                                fontSize = 10.sp,
-                                fontFamily = FontFamily.Monospace
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium
                             )
                             Row(
                                 modifier = Modifier
@@ -312,7 +333,7 @@ fun AgentScreen(
                             ) {
                                 NeuralVoices.presets.forEach { voice ->
                                     ElasticClayChip(
-                                        label = "${voice.displayName} (${voice.engineLabel})",
+                                        label = "${voice.displayName} · ${voice.engineLabel}",
                                         selected = project.voiceId == voice.id,
                                         accentColor = ForgeColors.VioletThink,
                                         onClick = {
@@ -325,14 +346,14 @@ fun AgentScreen(
                         }
                     }
 
-                    Spacer(Modifier.height(8.dp))
+                    Spacer(Modifier.height(10.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "Target Duration",
+                            text = "Duration",
                             color = ForgeColors.TextSecondary,
                             fontSize = 12.sp
                         )
@@ -363,9 +384,9 @@ fun AgentScreen(
                         ) {
                             items(project.attachments, key = { it.id }) { att ->
                                 Surface(
-                                    color = ForgeColors.SurfaceGlass,
+                                    color = ForgeColors.SurfaceDark,
                                     shape = RoundedCornerShape(10.dp),
-                                    border = BorderStroke(1.dp, ForgeColors.BorderGlass)
+                                    border = BorderStroke(1.dp, ForgeColors.BorderSubtle)
                                 ) {
                                     Row(
                                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
@@ -404,46 +425,38 @@ fun AgentScreen(
                         }
                     }
 
-                    Spacer(Modifier.height(8.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        ElasticClayButton(
-                            onClick = {
-                                val toLaunch = promptText
-                                if (promptText.isNotBlank()) {
-                                    promptText = ""
-                                }
-                                viewModel.triggerCloudRender(toLaunch)
-                            },
-                            enabled = !uiState.isDispatchingRender && !isRunning,
-                            containerColor = ForgeColors.MoltenOrange,
-                            modifier = Modifier.weight(1f)
+                    if (project.messages.size > 1) {
+                        Spacer(Modifier.height(4.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End
                         ) {
-                            Icon(Icons.Rounded.RocketLaunch, null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                text = if (uiState.isDispatchingRender) "Launching..." else "Launch Cloud Engine",
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 13.sp
-                            )
-                        }
-
-                        if (project.messages.size > 1) {
-                            ElasticGlassOutlinedButton(
-                                onClick = { viewModel.clearConversationHistory() },
-                                accentColor = ForgeColors.TextMuted,
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable { viewModel.clearConversationHistory() }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
-                                Icon(Icons.Rounded.DeleteSweep, null, modifier = Modifier.size(16.dp))
+                                Icon(
+                                    Icons.Rounded.DeleteSweep,
+                                    contentDescription = null,
+                                    tint = ForgeColors.TextMuted,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text(
+                                    text = "Clear chat",
+                                    color = ForgeColors.TextMuted,
+                                    fontSize = 11.sp
+                                )
                             }
                         }
                     }
                 }
             }
 
-            if (project.messages.size <= 1) {
+            if (project.messages.size <= 1 && !isCompletedOrFailed) {
                 item {
                     StarterTemplateStrip(
                         onSelectTemplate = { tpl ->
@@ -511,7 +524,7 @@ fun AgentScreen(
         // Pre-render Review Gate Bar
         AnimatedVisibility(visible = uiState.agentPhase == AgentPhase.AWAITING_APPROVAL) {
             ClayGlassCard(
-                cornerRadius = 18.dp,
+                cornerRadius = 16.dp,
                 highlightColor = ForgeColors.AmberWarn,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -519,7 +532,7 @@ fun AgentScreen(
                 contentPadding = PaddingValues(12.dp)
             ) {
                 Text(
-                    text = "Review Gate: Approve commit & GitHub Actions render?",
+                    text = "Approve commit & cloud render?",
                     color = ForgeColors.AmberWarn,
                     style = MaterialTheme.typography.titleSmall
                 )
@@ -530,22 +543,22 @@ fun AgentScreen(
                         containerColor = ForgeColors.EmeraldOk,
                         modifier = Modifier.weight(1f)
                     ) {
-                        Text("Approve & Render", fontWeight = FontWeight.Bold)
+                        Text("Approve", fontWeight = FontWeight.Bold)
                     }
                     ElasticGlassOutlinedButton(
                         onClick = { viewModel.resolvePendingApproval(false) },
                         modifier = Modifier.weight(1f)
                     ) {
-                        Text("Pause & Edit")
+                        Text("Pause")
                     }
                 }
             }
         }
 
-        // Bottom Frosted Prompt Composer & One-Tap Cloud Director Bar
+        // Bottom Prompt Composer
         Surface(
             color = ForgeColors.SurfaceGlass,
-            border = BorderStroke(1.dp, ForgeColors.BorderGlass),
+            border = BorderStroke(1.dp, ForgeColors.BorderSubtle.copy(alpha = 0.65f)),
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(
@@ -557,19 +570,17 @@ fun AgentScreen(
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.Bottom,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     OutlinedTextField(
                         value = promptText,
                         onValueChange = { promptText = it },
                         placeholder = {
                             Text(
-                                text = if (project.lastPrompt.isNotBlank()) {
-                                    "Follow-up edit or new topic (${project.lastPrompt})"
-                                } else if (project.directorMode == DirectorMode.AUTONOMOUS) {
-                                    "Topic, hook idea, or style brief..."
-                                } else {
-                                    "Describe cuts, punch-ins, captions & pacing..."
+                                text = when {
+                                    isCompletedOrFailed -> "Enter a prompt for a new reel..."
+                                    project.directorMode == DirectorMode.AUTONOMOUS -> "Describe your video idea..."
+                                    else -> "Describe cuts, zooms & captions..."
                                 },
                                 color = ForgeColors.TextMuted,
                                 fontSize = 13.sp,
@@ -579,12 +590,12 @@ fun AgentScreen(
                         },
                         maxLines = 4,
                         modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(18.dp),
+                        shape = RoundedCornerShape(14.dp),
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedBorderColor = ForgeColors.MoltenOrange,
                             unfocusedBorderColor = ForgeColors.BorderSubtle,
-                            focusedContainerColor = ForgeColors.SurfaceClay,
-                            unfocusedContainerColor = ForgeColors.SurfaceClay,
+                            focusedContainerColor = ForgeColors.SurfaceDark,
+                            unfocusedContainerColor = ForgeColors.SurfaceDark,
                             focusedTextColor = ForgeColors.TextPrimary,
                             unfocusedTextColor = ForgeColors.TextPrimary
                         )
@@ -603,11 +614,11 @@ fun AgentScreen(
                         enabled = isRunning || (!uiState.isDispatchingRender && promptText.isNotBlank()),
                         containerColor = if (isRunning) ForgeColors.RoseError else ForgeColors.ElectricCyan,
                         contentPadding = PaddingValues(0.dp),
-                        modifier = Modifier.size(52.dp)
+                        modifier = Modifier.size(50.dp)
                     ) {
                         Icon(
                             imageVector = if (isRunning) Icons.Rounded.Stop else Icons.Rounded.Send,
-                            contentDescription = if (isRunning) "Stop" else "Run AI Director"
+                            contentDescription = if (isRunning) "Stop" else "AI Plan & Chat"
                         )
                     }
                 }
@@ -641,9 +652,11 @@ fun AgentScreen(
                     Spacer(Modifier.width(8.dp))
                     Text(
                         text = if (uiState.isDispatchingRender) {
-                            "Dispatching Cloud Render..."
+                            "Starting Cloud Render..."
+                        } else if (isCompletedOrFailed && promptText.isNotBlank()) {
+                            "Create New Reel"
                         } else {
-                            "Cloud Autonomous Render"
+                            "Create Reel in Cloud"
                         },
                         fontWeight = FontWeight.Bold,
                         fontSize = 13.sp,
@@ -669,31 +682,37 @@ private fun StarterTemplateStrip(
                 Icons.Rounded.AutoAwesome,
                 contentDescription = null,
                 tint = ForgeColors.MoltenOrange,
-                modifier = Modifier.size(16.dp)
+                modifier = Modifier.size(15.dp)
             )
             Text(
-                text = "DIRECTOR PRESETS",
+                text = "Quick Ideas",
                 color = ForgeColors.TextSecondary,
-                fontSize = 11.sp,
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.Bold
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold
             )
         }
         LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             items(CloudEngineTemplates.starterTemplates, key = { it.id }) { tpl ->
                 ClayGlassCard(
                     onClick = { onSelectTemplate(tpl) },
-                    cornerRadius = 20.dp,
-                    highlightColor = ForgeColors.ElectricCyan,
-                    modifier = Modifier.width(230.dp),
-                    contentPadding = PaddingValues(13.dp)
+                    cornerRadius = 16.dp,
+                    highlightColor = ForgeColors.BorderSubtle,
+                    modifier = Modifier.width(216.dp),
+                    contentPadding = PaddingValues(12.dp)
                 ) {
-                    StatusBadge(label = tpl.badge, color = ForgeColors.ElectricCyan)
-                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = tpl.badge,
+                        color = ForgeColors.ElectricCyan,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Spacer(Modifier.height(4.dp))
                     Text(
                         text = tpl.title,
                         style = MaterialTheme.typography.titleSmall,
-                        color = ForgeColors.TextPrimary
+                        color = ForgeColors.TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                     Spacer(Modifier.height(4.dp))
                     Text(
@@ -713,44 +732,28 @@ private fun StarterTemplateStrip(
 private fun AgentMessageCard(message: AgentMessage) {
     when (message.role) {
         MessageRole.SYSTEM_EVENT -> {
-            ClayGlassCard(
-                cornerRadius = 16.dp,
-                highlightColor = ForgeColors.ElectricCyan,
-                contentPadding = PaddingValues(11.dp)
-            ) {
-                Row(
-                    verticalAlignment = Alignment.Top,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Icon(
-                        Icons.Rounded.Terminal,
-                        contentDescription = null,
-                        tint = ForgeColors.ElectricCyan,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Text(
-                        text = message.content,
-                        color = ForgeColors.TextSecondary,
-                        fontSize = 12.sp,
-                        fontFamily = FontFamily.Monospace
-                    )
-                }
-            }
+            Text(
+                text = message.content,
+                color = ForgeColors.TextMuted,
+                fontSize = 11.sp,
+                lineHeight = 16.sp,
+                modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
+            )
         }
 
         MessageRole.USER -> {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                 Surface(
                     color = ForgeColors.MoltenSoft,
-                    shape = RoundedCornerShape(18.dp),
-                    border = BorderStroke(1.dp, ForgeColors.MoltenOrange.copy(alpha = 0.5f)),
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, ForgeColors.MoltenOrange.copy(alpha = 0.4f)),
                     modifier = Modifier.fillMaxWidth(0.88f)
                 ) {
                     Text(
                         text = message.content,
                         color = ForgeColors.TextPrimary,
                         style = MaterialTheme.typography.bodyMedium,
-                        modifier = Modifier.padding(13.dp)
+                        modifier = Modifier.padding(12.dp)
                     )
                 }
             }
@@ -759,7 +762,7 @@ private fun AgentMessageCard(message: AgentMessage) {
         MessageRole.ASSISTANT -> {
             var showThinking by remember { mutableStateOf(false) }
             ClayGlassCard(
-                cornerRadius = 20.dp,
+                cornerRadius = 16.dp,
                 highlightColor = ForgeColors.IndigoAccent,
                 contentPadding = PaddingValues(13.dp)
             ) {
@@ -769,7 +772,7 @@ private fun AgentMessageCard(message: AgentMessage) {
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     StatusBadge(
-                        label = "FORGE DIRECTOR",
+                        label = "DIRECTOR",
                         color = ForgeColors.ElectricCyan,
                         showDot = true
                     )
@@ -783,10 +786,9 @@ private fun AgentMessageCard(message: AgentMessage) {
                             horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             Text(
-                                text = if (showThinking) "Hide Thinking" else "Thinking",
+                                text = if (showThinking) "Hide notes" else "Notes",
                                 color = ForgeColors.VioletThink,
-                                fontSize = 11.sp,
-                                fontFamily = FontFamily.Monospace
+                                fontSize = 11.sp
                             )
                             Icon(
                                 imageVector = if (showThinking) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
@@ -802,13 +804,12 @@ private fun AgentMessageCard(message: AgentMessage) {
                     Surface(
                         color = ForgeColors.VioletSoft,
                         shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, ForgeColors.VioletThink.copy(alpha = 0.35f)),
                         modifier = Modifier.padding(top = 8.dp)
                     ) {
                         Text(
                             text = message.thinking.orEmpty(),
                             color = Color(0xFFDDD6FE),
-                            fontSize = 12.sp,
+                            fontSize = 11.sp,
                             fontFamily = FontFamily.Monospace,
                             modifier = Modifier.padding(10.dp)
                         )
@@ -845,12 +846,12 @@ private fun ToolCallCard(toolCall: ToolCallRecord) {
     }
 
     Surface(
-        color = ForgeColors.SurfaceGlass,
-        shape = RoundedCornerShape(14.dp),
-        border = BorderStroke(1.dp, statusColor.copy(alpha = 0.38f)),
+        color = ForgeColors.SurfaceDark,
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, statusColor.copy(alpha = 0.28f)),
         modifier = Modifier.fillMaxWidth()
     ) {
-        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -866,14 +867,14 @@ private fun ToolCallCard(toolCall: ToolCallRecord) {
                         imageVector = statusIcon,
                         contentDescription = null,
                         tint = statusColor,
-                        modifier = Modifier.size(16.dp)
+                        modifier = Modifier.size(15.dp)
                     )
                 }
                 Text(
                     text = toolCall.toolName,
                     color = ForgeColors.TextPrimary,
                     fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
+                    fontWeight = FontWeight.SemiBold,
                     fontSize = 12.sp,
                     modifier = Modifier.weight(1f)
                 )
@@ -916,7 +917,7 @@ private fun ToolCallCard(toolCall: ToolCallRecord) {
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     Text(
-                        text = if (expandedDiff) "Hide Code Diff" else "View Code Diff",
+                        text = if (expandedDiff) "Hide Diff" else "View Diff",
                         color = ForgeColors.MoltenOrange,
                         fontSize = 11.sp,
                         fontFamily = FontFamily.Monospace,

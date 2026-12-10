@@ -97,7 +97,7 @@ fun CodeIdeScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             ElasticClayChip(
-                label = "TSX / JSON Files",
+                label = "Files",
                 selected = !showVisualFfmpeg,
                 accentColor = ForgeColors.ElectricCyan,
                 leadingIcon = { Icon(Icons.Rounded.Code, null, Modifier.size(15.dp)) },
@@ -114,11 +114,11 @@ fun CodeIdeScreen(
             ElasticGlassOutlinedButton(
                 onClick = { viewModel.runStaticValidation() },
                 accentColor = ForgeColors.EmeraldOk,
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
             ) {
                 Icon(Icons.Rounded.Verified, null, tint = ForgeColors.EmeraldOk, modifier = Modifier.size(15.dp))
                 Spacer(Modifier.width(4.dp))
-                Text("Check", fontSize = 12.sp)
+                Text("Check", fontSize = 12.sp, maxLines = 1)
             }
         }
 
@@ -263,9 +263,10 @@ fun CodeIdeScreen(
                     text = if (uiState.isDispatchingRender) {
                         uiState.agentStatusMessage
                     } else {
-                        "Sync Workspace & Launch Cloud Pipeline"
+                        "Sync & Render in Cloud"
                     },
-                    fontWeight = FontWeight.Bold
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1
                 )
             }
         }

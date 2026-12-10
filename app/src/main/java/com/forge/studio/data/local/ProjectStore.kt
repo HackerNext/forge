@@ -56,6 +56,20 @@ class ProjectStore(private val context: Context) : RenderStorage {
         File(assetsDir, projectId).deleteRecursively()
     }
 
+    fun deleteProject(project: ForgeProject) {
+        deleteProject(project.id)
+        val rendersCanonical = runCatching { rendersDir.canonicalFile }.getOrNull()
+        project.renderJobs.forEach { job ->
+            File(rendersDir, job.jobId).deleteRecursively()
+        }
+        project.activeVideoPath?.let { videoPath ->
+            val parent = runCatching { File(videoPath).parentFile?.canonicalFile }.getOrNull()
+            if (parent != null && rendersCanonical != null && parent.parentFile == rendersCanonical) {
+                parent.deleteRecursively()
+            }
+        }
+    }
+
     override fun getRenderDirectory(jobId: String): File {
         return File(rendersDir, jobId).apply { mkdirs() }
     }
