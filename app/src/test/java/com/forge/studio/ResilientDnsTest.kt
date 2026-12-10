@@ -37,7 +37,11 @@ class ResilientDnsTest {
         val v4 = ipv4(host, 74)
 
         val dns = ResilientDns(
-            primaryDns = Dns { listOf(v6, v4) },
+            primaryDns = object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> {
+                    return listOf(v6, v4)
+                }
+            },
             fallbackLookup = { fail("Fallback should not be called when primary succeeds"); emptyList() }
         )
 
@@ -56,7 +60,11 @@ class ResilientDnsTest {
         val v4 = ipv4(host, 99)
 
         val dns = ResilientDns(
-            primaryDns = Dns { throw UnknownHostException("Unable to resolve host \"$host\"") },
+            primaryDns = object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> {
+                    throw UnknownHostException("Unable to resolve host \"$host\"")
+                }
+            },
             fallbackLookup = { listOf(v6, v4) }
         )
 
@@ -70,7 +78,11 @@ class ResilientDnsTest {
         val v4 = ipv4(host, 12)
 
         val dns = ResilientDns(
-            primaryDns = Dns { emptyList() },
+            primaryDns = object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> {
+                    return emptyList()
+                }
+            },
             fallbackLookup = { listOf(v4) }
         )
 
@@ -84,7 +96,11 @@ class ResilientDnsTest {
         val fallbackError = UnknownHostException("Fallback failed")
 
         val dns = ResilientDns(
-            primaryDns = Dns { throw primaryError },
+            primaryDns = object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> {
+                    throw primaryError
+                }
+            },
             fallbackLookup = { throw fallbackError }
         )
 
