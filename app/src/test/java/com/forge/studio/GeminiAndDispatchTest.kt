@@ -38,7 +38,7 @@ class GeminiAndDispatchTest {
         assertEquals("gemini-3.8-flash", GeminiLlmClient.normalizeModelId("gemini-2.5-pro"))
         assertEquals("gemini-3.8-flash", GeminiLlmClient.normalizeModelId("models/gemini-2.5-flash"))
         assertEquals("gemini-3.5-flash-lite", GeminiLlmClient.normalizeModelId("gemini-2.5-flash-lite"))
-        assertEquals("gemini-3.8-flash", GeminiLlmClient.normalizeModelId("forge-autonomous-sim-v1"))
+        assertEquals("gemini-4-hydrogen", GeminiLlmClient.normalizeModelId("forge-autonomous-sim-v1"))
         assertEquals("gemini-4-hydrogen", GeminiLlmClient.normalizeModelId("  models/gemini-4-hydrogen  "))
     }
 
@@ -153,7 +153,7 @@ class GeminiAndDispatchTest {
     }
 
     @Test
-    fun `gemini discovery prefers gemini-3-flash-preview ahead of other discovered models`() = runTest {
+    fun `gemini discovery prefers gemini-4-hydrogen ahead of other discovered models`() = runTest {
         val requestedUrls = mutableListOf<String>()
         val okHttp = OkHttpClient.Builder()
             .addInterceptor(Interceptor { chain ->
@@ -167,18 +167,19 @@ class GeminiAndDispatchTest {
                             {"name": "models/gemini-2.5-flash-latest", "supportedGenerationMethods": ["generateContent"]},
                             {"name": "models/gemini-3.1-pro-preview", "supportedGenerationMethods": ["generateContent"]},
                             {"name": "models/gemini-3-flash-preview", "supportedGenerationMethods": ["generateContent"]},
+                            {"name": "models/gemini-4-hydrogen", "supportedGenerationMethods": ["generateContent"]},
                             {"name": "models/text-embedding-004", "supportedGenerationMethods": ["embedContent"]}
                           ]
                         }
                     """.trimIndent()
-                    url.contains("/models/gemini-3-flash-preview:generateContent") -> 200 to """
+                    url.contains("/models/gemini-4-hydrogen:generateContent") -> 200 to """
                         {
                           "candidates": [
                             {
                               "finishReason": "STOP",
                               "content": {
                                 "role": "model",
-                                "parts": [{"text": "Preview model selected."}]
+                                "parts": [{"text": "Hydrogen model selected."}]
                               }
                             }
                           ]
@@ -207,10 +208,11 @@ class GeminiAndDispatchTest {
         )
 
         val result = client.completeTurn("system", listOf(LlmTurnMessage.User("hello")))
-        assertTrue("Expected recovery with preferred preview model, got ${result.exceptionOrNull()}", result.isSuccess)
-        assertEquals("Preview model selected.", result.getOrThrow().text)
-        assertTrue(requestedUrls.any { it.contains("/models/gemini-3-flash-preview:generateContent") })
+        assertTrue("Expected recovery with preferred free-tier model, got ${result.exceptionOrNull()}", result.isSuccess)
+        assertEquals("Hydrogen model selected.", result.getOrThrow().text)
+        assertTrue(requestedUrls.any { it.contains("/models/gemini-4-hydrogen:generateContent") })
+        assertFalse(requestedUrls.any { it.contains("/models/gemini-3-flash-preview:generateContent") })
         assertFalse(requestedUrls.any { it.contains("/models/gemini-3.8-flash:generateContent") })
-        assertEquals("gemini-3-flash-preview", GeminiLlmClient.FALLBACK_MODELS.first())
+        assertEquals("gemini-4-hydrogen", GeminiLlmClient.FALLBACK_MODELS.first())
     }
 }
