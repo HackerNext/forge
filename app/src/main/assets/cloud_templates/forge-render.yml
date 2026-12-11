@@ -57,6 +57,31 @@ on:
         required: false
         default: "45"
         type: string
+      stack_mode:
+        description: "Target rendering stack (auto | 2d_comic | 3d_threejs | hyperframes | ai_gpu)"
+        required: false
+        default: "auto"
+        type: string
+      execution_mode:
+        description: "Mission mode (fast | review | goal)"
+        required: false
+        default: "review"
+        type: string
+      reference_url:
+        description: "Optional YouTube or media reference URL"
+        required: false
+        default: ""
+        type: string
+      model_id:
+        description: "Preferred Gemini director model ID"
+        required: false
+        default: "gemini-4-hydrogen"
+        type: string
+      plan_summary:
+        description: "Compact locked Plan Artifact & active /learn rules summary"
+        required: false
+        default: ""
+        type: string
 
 jobs:
   render:
@@ -68,6 +93,11 @@ jobs:
       FORGE_WORKSPACE_DIR: ${{ inputs.workspace_dir }}
       FORGE_COMPOSITION_ID: ${{ inputs.composition_id }}
       FORGE_RENDER_MODE: ${{ inputs.render_mode }}
+      FORGE_STACK_MODE: ${{ inputs.stack_mode }}
+      FORGE_EXECUTION_MODE: ${{ inputs.execution_mode }}
+      FORGE_REFERENCE_URL: ${{ inputs.reference_url }}
+      GEMINI_MODEL: ${{ inputs.model_id }}
+      FORGE_PLAN_SUMMARY: ${{ inputs.plan_summary }}
       FORGE_FPS: ${{ inputs.fps }}
       FORGE_WIDTH: ${{ inputs.width }}
       FORGE_HEIGHT: ${{ inputs.height }}

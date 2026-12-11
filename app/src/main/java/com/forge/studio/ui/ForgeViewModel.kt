@@ -15,11 +15,16 @@ import com.forge.studio.data.remote.github.GitHubWorkflowRun
 import com.forge.studio.data.remote.github.RepoVerificationResult
 import com.forge.studio.data.remote.llm.GeminiLlmClient
 import com.forge.studio.data.remote.llm.LlmClientFactory
+import com.forge.studio.data.remote.llm.OnDeviceGeminiService
 import com.forge.studio.data.templates.BuiltInSkills
 import com.forge.studio.data.templates.CloudEngineTemplates
-import com.forge.studio.domain.engine.AgentRunCallbacks
 import com.forge.studio.domain.engine.DiffGenerator
+import com.forge.studio.domain.engine.FormattedUserError
+import com.forge.studio.domain.engine.HumanErrorFormatter
+import com.forge.studio.domain.engine.ParsedComposerInput
 import com.forge.studio.domain.engine.ProjectLifecycle
+import com.forge.studio.domain.engine.SlashCommandKind
+import com.forge.studio.domain.engine.SlashCommandParser
 import com.forge.studio.domain.engine.ValidationReport
 import com.forge.studio.domain.engine.VideoAgentOrchestrator
 import com.forge.studio.domain.engine.WorkspaceValidator
@@ -31,18 +36,33 @@ import com.forge.studio.domain.model.BrandKit
 import com.forge.studio.domain.model.CloudEngineSettings
 import com.forge.studio.domain.model.CloudRenderJob
 import com.forge.studio.domain.model.CloudRunStatus
+import com.forge.studio.domain.model.DirectorGeminiModel
 import com.forge.studio.domain.model.DirectorMode
+import com.forge.studio.domain.model.DirectorPlanArtifact
 import com.forge.studio.domain.model.ExecutionMode
 import com.forge.studio.domain.model.FfmpegPipelineSpec
 import com.forge.studio.domain.model.ForgeProject
+import com.forge.studio.domain.model.ForgeThemeMode
 import com.forge.studio.domain.model.GitHubConfig
+import com.forge.studio.domain.model.GrillQaEntry
+import com.forge.studio.domain.model.GrillSession
+import com.forge.studio.domain.model.LearnedRule
 import com.forge.studio.domain.model.LlmProvider
+import com.forge.studio.domain.model.MessageKind
 import com.forge.studio.domain.model.MessageRole
+import com.forge.studio.domain.model.MissionStatus
+import com.forge.studio.domain.model.PipelineStage
+import com.forge.studio.domain.model.PlanComment
+import com.forge.studio.domain.model.ProposalStatus
+import com.forge.studio.domain.model.QaReport
 import com.forge.studio.domain.model.RenderCodec
 import com.forge.studio.domain.model.RenderMode
 import com.forge.studio.domain.model.RenderReport
+import com.forge.studio.domain.model.RenderStack
+import com.forge.studio.domain.model.RuleProposal
 import com.forge.studio.domain.model.SkillFileEntry
-import com.forge.studio.domain.model.StarterTemplate
+import com.forge.studio.domain.model.StoryboardPlan
+import com.forge.studio.domain.model.StoryboardScene
 import com.forge.studio.domain.model.VideoAspectRatio
 import com.forge.studio.domain.model.WorkspaceFile
 import kotlinx.coroutines.CancellationException
@@ -56,26 +76,43 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.util.UUID
 
-enum class ForgeTab(val label: String) {
-    DIRECTOR("Director"),
-    MONITOR("Studio"),
-    PROJECTS("Projects"),
-    VAULT("Vault"),
-    ENGINE("Settings")
+enum class ForgeDestination(val label: String) {
+    MISSION("Mission"),
+    RULES_SKILLS("Rules & Skills"),
+    SETTINGS("Settings")
 }
+
+enum class ArtifactTab(val label: String) {
+    PLAN("Plan"),
+    RESEARCH("Research"),
+    VIDEO("Video"),
+    WORKSPACE("Workspace")
+}
+
+data class BtwOverlayState(
+    val question: String,
+    val answer: String = "",
+    val isLoading: Boolean = true,
+    val error: FormattedUserError? = null
+)
 
 data class ForgeUiState(
     val projects: List<ForgeProject> = emptyList(),
     val activeProjectId: String = "",
-    val activeTab: ForgeTab = ForgeTab.DIRECTOR,
-    val openStudioCodeTabRequest: Int = 0,
+    val destination: ForgeDestination = ForgeDestination.MISSION,
+    val showArtifactsSheet: Boolean = false,
+    val activeArtifactTab: ArtifactTab = ArtifactTab.PLAN,
     val skills: List<AgentSkillPack> = emptyList(),
     val brandKits: List<BrandKit> = emptyList(),
     val activeBrandKitId: String = "forge-obsidian",
+    val learnedRules: List<LearnedRule> = emptyList(),
     val engineSettings: CloudEngineSettings = CloudEngineSettings(),
     val aiConfig: AiConfig = AiConfig(),
     val agentPhase: AgentPhase = AgentPhase.IDLE,
     val agentStatusMessage: String = "Ready",
+    val isLocalWorkflowRunning: Boolean = false,
+    val localWorkflowLabel: String = "",
+    val btwOverlay: BtwOverlayState? = null,
     val selectedCodeFilePath: String = "src/MainVideo.tsx",
     val validationReport: ValidationReport? = null,
     val repoVerification: RepoVerificationResult? = null,
@@ -91,7 +128,7 @@ data class ForgeUiState(
     val activeProject: ForgeProject
         get() = projects.firstOrNull { it.id == activeProjectId }
             ?: projects.firstOrNull()
-            ?: CloudEngineTemplates.createStarterProject("Forge Launch Reel")
+            ?: CloudEngineTemplates.createStarterProject("New Mission")
 
     val activeBrandKit: BrandKit
         get() = brandKits.firstOrNull { it.id == activeBrandKitId }
@@ -105,6 +142,7 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
     private val projectStore = ProjectStore(application)
     private val skillVaultRepo = SkillVaultRepository(application)
     private val gitHubClient = GitHubActionsClient()
+    private val geminiService = OnDeviceGeminiService()
     private val orchestrator = VideoAgentOrchestrator(
         gitHubClient = gitHubClient,
         llmClientFactory = LlmClientFactory(),
@@ -120,7 +158,9 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
     private val _uiState = MutableStateFlow(ForgeUiState())
     val uiState: StateFlow<ForgeUiState> = _uiState.asStateFlow()
 
-    private var activeAgentJob: Job? = null
+    private var activeLocalWorkflowJob: Job? = null
+    private var activeRenderJob: Job? = null
+    private var activeBtwJob: Job? = null
 
     init {
         val loadedProjects = projectStore.loadAllProjects()
@@ -144,10 +184,12 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val engineCfg = settingsStore.loadEngineSettings()
             val aiCfg = resolveAgentAiConfig(settingsStore.loadAiConfig(), engineCfg)
+            val rules = settingsStore.loadLearnedRules()
             _uiState.update {
                 it.copy(
                     engineSettings = engineCfg,
-                    aiConfig = aiCfg
+                    aiConfig = aiCfg,
+                    learnedRules = rules
                 )
             }
             if (engineCfg.isGitHubReady()) {
@@ -156,8 +198,31 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun selectTab(tab: ForgeTab) {
-        _uiState.update { it.copy(activeTab = tab) }
+    // -----------------------------------------------------------------------
+    // Navigation, Drawer & Artifacts Sheet
+    // -----------------------------------------------------------------------
+    fun openDestination(destination: ForgeDestination) {
+        _uiState.update { it.copy(destination = destination) }
+    }
+
+    fun openArtifactsSheet(tab: ArtifactTab? = null) {
+        val proj = _uiState.value.activeProject
+        val resolvedTab = tab ?: when {
+            proj.planArtifact != null -> ArtifactTab.PLAN
+            !proj.activeVideoPath.isNullOrBlank() || proj.renderJobs.any { !it.localVideoPath.isNullOrBlank() } ->
+                ArtifactTab.VIDEO
+            proj.researchBrief != null -> ArtifactTab.RESEARCH
+            else -> ArtifactTab.WORKSPACE
+        }
+        _uiState.update { it.copy(showArtifactsSheet = true, activeArtifactTab = resolvedTab) }
+    }
+
+    fun selectArtifactTab(tab: ArtifactTab) {
+        _uiState.update { it.copy(activeArtifactTab = tab) }
+    }
+
+    fun closeArtifactsSheet() {
+        _uiState.update { it.copy(showArtifactsSheet = false) }
     }
 
     fun clearSnackbar() {
@@ -168,8 +233,1204 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(snackbarMessage = msg) }
     }
 
+    fun setThemeMode(mode: ForgeThemeMode) {
+        val updated = _uiState.value.engineSettings.copy(themeMode = mode)
+        saveEngineSettings(updated, showSavedSnackbar = false)
+    }
+
     // -----------------------------------------------------------------------
-    // Skill & Brand Vault Operations
+    // Mission Inbox Operations (+ New, Select, Rename, Fork, Delete)
+    // -----------------------------------------------------------------------
+    fun createNewMission(title: String = "") {
+        val cleanTitle = title.trim().ifBlank { "New Mission" }
+        val active = _uiState.value.activeProject
+        val created = CloudEngineTemplates.createStarterProject(
+            name = cleanTitle,
+            aspectRatio = active.aspectRatio,
+            fps = active.fps,
+            durationSec = active.durationSec,
+            renderMode = active.renderMode
+        ).copy(
+            renderStack = active.renderStack,
+            selectedGeminiModelId = active.selectedGeminiModelId,
+            executionMode = active.executionMode,
+            voiceId = active.voiceId
+        )
+        projectStore.saveProject(created)
+        _uiState.update { state ->
+            state.copy(
+                projects = listOf(created) + state.projects,
+                activeProjectId = created.id,
+                destination = ForgeDestination.MISSION,
+                showArtifactsSheet = false,
+                agentPhase = AgentPhase.IDLE,
+                agentStatusMessage = "Ready",
+                selectedCodeFilePath = "src/MainVideo.tsx",
+                validationReport = null
+            )
+        }
+    }
+
+    fun selectMission(projectId: String) {
+        val target = _uiState.value.projects.firstOrNull { it.id == projectId } ?: return
+        val isRenderingThis = _uiState.value.isDispatchingRender && _uiState.value.activeProjectId == projectId
+        val (phase, status) = if (isRenderingThis) {
+            _uiState.value.agentPhase to _uiState.value.agentStatusMessage
+        } else {
+            ProjectLifecycle.deriveAgentPhaseForProject(target)
+        }
+        _uiState.update { state ->
+            state.copy(
+                activeProjectId = projectId,
+                destination = ForgeDestination.MISSION,
+                showArtifactsSheet = false,
+                agentPhase = phase,
+                agentStatusMessage = status,
+                selectedCodeFilePath = target.files.firstOrNull { it.path == "src/MainVideo.tsx" }?.path
+                    ?: target.files.firstOrNull()?.path.orEmpty(),
+                validationReport = null
+            )
+        }
+    }
+
+    fun renameActiveMission(newTitle: String) {
+        val cleaned = newTitle.trim()
+        if (cleaned.isBlank()) return
+        val curr = _uiState.value.activeProject
+        saveAndUpdateProject(curr.copy(name = cleaned))
+    }
+
+    fun forkMission(
+        sourceId: String = _uiState.value.activeProjectId,
+        targetStack: RenderStack? = null,
+        newTitle: String? = null
+    ) {
+        val source = _uiState.value.projects.firstOrNull { it.id == sourceId }
+            ?: _uiState.value.activeProject
+        val forked = ProjectLifecycle.forkMission(
+            source = source,
+            targetStack = targetStack,
+            newTitle = newTitle
+        )
+        projectStore.saveProject(forked)
+        val (phase, status) = ProjectLifecycle.deriveAgentPhaseForProject(forked)
+        _uiState.update { state ->
+            state.copy(
+                projects = listOf(forked) + state.projects,
+                activeProjectId = forked.id,
+                destination = ForgeDestination.MISSION,
+                showArtifactsSheet = false,
+                agentPhase = phase,
+                agentStatusMessage = status,
+                snackbarMessage = "Forked \"${source.name}\" to ${forked.renderStack.shortLabel}"
+            )
+        }
+    }
+
+    fun deleteMission(projectId: String) {
+        val state = _uiState.value
+        val target = state.projects.firstOrNull { it.id == projectId } ?: return
+        val deletingActive = state.activeProjectId == projectId
+        if (deletingActive) {
+            activeLocalWorkflowJob?.cancel()
+            activeRenderJob?.cancel()
+            orchestrator.resolvePendingApproval(false)
+        }
+        projectStore.deleteProject(target)
+        val outcome = ProjectLifecycle.deleteProjectFromList(
+            projects = state.projects,
+            activeProjectId = state.activeProjectId,
+            deleteId = projectId
+        )
+        if (outcome.createdFallbackStarter) {
+            projectStore.saveProject(outcome.nextActiveProject)
+        }
+        _uiState.update { curr ->
+            val nextActive = outcome.nextActiveProject
+            val (nextPhase, nextStatus) = if (deletingActive) {
+                ProjectLifecycle.deriveAgentPhaseForProject(nextActive)
+            } else {
+                curr.agentPhase to curr.agentStatusMessage
+            }
+            curr.copy(
+                projects = outcome.remainingProjects,
+                activeProjectId = nextActive.id,
+                agentPhase = nextPhase,
+                agentStatusMessage = nextStatus,
+                isLocalWorkflowRunning = if (deletingActive) false else curr.isLocalWorkflowRunning,
+                isDispatchingRender = if (deletingActive) false else curr.isDispatchingRender,
+                snackbarMessage = "Deleted \"${target.name}\""
+            )
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Composer Pill Selectors & Attachments
+    // -----------------------------------------------------------------------
+    fun setRenderStack(stack: RenderStack) {
+        val curr = _uiState.value.activeProject
+        val updatedPlan = curr.planArtifact?.copy(selectedStack = stack)
+        saveAndUpdateProject(curr.copy(renderStack = stack, planArtifact = updatedPlan))
+    }
+
+    fun setSelectedGeminiModel(model: DirectorGeminiModel) {
+        val curr = _uiState.value.activeProject
+        saveAndUpdateProject(curr.copy(selectedGeminiModelId = model.modelId))
+    }
+
+    fun setExecutionMode(mode: ExecutionMode) {
+        val curr = _uiState.value.activeProject
+        saveAndUpdateProject(curr.copy(executionMode = mode))
+    }
+
+    fun setReferenceUrl(url: String) {
+        val curr = _uiState.value.activeProject
+        val clean = url.trim()
+        saveAndUpdateProject(curr.copy(referenceUrl = clean))
+        if (clean.isNotBlank()) {
+            showMessage("Attached reference URL")
+        }
+    }
+
+    fun updateProjectSpecs(
+        directorMode: DirectorMode? = null,
+        aspectRatio: VideoAspectRatio? = null,
+        fps: Int? = null,
+        durationSec: Int? = null,
+        voiceId: String? = null,
+        codec: RenderCodec? = null,
+        renderMode: RenderMode? = null,
+        executionMode: ExecutionMode? = null
+    ) {
+        val curr = _uiState.value.activeProject
+        val nextDirector = directorMode ?: curr.directorMode
+        val derivedRenderMode = renderMode ?: when (nextDirector) {
+            DirectorMode.AUTONOMOUS -> RenderMode.REMOTION_THEN_FFMPEG
+            DirectorMode.FOOTAGE_ASSETS -> RenderMode.FFMPEG_ONLY
+        }
+        saveAndUpdateProject(
+            curr.copy(
+                directorMode = nextDirector,
+                aspectRatio = aspectRatio ?: curr.aspectRatio,
+                fps = fps ?: curr.fps,
+                durationSec = durationSec ?: curr.durationSec,
+                voiceId = voiceId ?: curr.voiceId,
+                codec = codec ?: curr.codec,
+                renderMode = derivedRenderMode,
+                executionMode = executionMode ?: curr.executionMode
+            )
+        )
+    }
+
+    fun importAttachment(uri: Uri) {
+        viewModelScope.launch {
+            val curr = _uiState.value.activeProject
+            val att = projectStore.importAttachment(curr.id, uri)
+            if (att == null) {
+                showMessage("Could not import the selected media file.")
+                return@launch
+            }
+            var updated = curr.copy(attachments = curr.attachments + att)
+            if (updated.ffmpegPipeline.inputAssetPath.isBlank() && att.kind.name == "VIDEO") {
+                val nextPipeline = updated.ffmpegPipeline.copy(inputAssetPath = att.repoRelativePath)
+                val pipelineJson = prettyJson.encodeToString(nextPipeline)
+                val nextFiles = updated.files.filterNot { it.path == "ffmpeg/pipeline.json" } +
+                    WorkspaceFile("ffmpeg/pipeline.json", pipelineJson)
+                updated = updated.copy(ffmpegPipeline = nextPipeline, files = nextFiles.sortedBy { it.path })
+            }
+            saveAndUpdateProject(updated)
+            showMessage("Attached ${att.displayName}")
+        }
+    }
+
+    fun removeAttachment(attachmentId: String) {
+        val curr = _uiState.value.activeProject
+        saveAndUpdateProject(curr.copy(attachments = curr.attachments.filterNot { it.id == attachmentId }))
+    }
+
+    // -----------------------------------------------------------------------
+    // Composer Entrypoint & Slash Commands (/grill-me, /research, /plan, /btw, /learn, /fork, /fast, /goal)
+    // -----------------------------------------------------------------------
+    fun submitComposerInput(rawInput: String) {
+        val trimmed = rawInput.trim()
+        if (trimmed.isBlank()) return
+
+        when (val parsed = SlashCommandParser.parse(trimmed)) {
+            is ParsedComposerInput.Slash -> handleSlashCommand(parsed.kind, parsed.argument)
+            is ParsedComposerInput.PlainPrompt -> handlePlainPrompt(parsed.text)
+        }
+    }
+
+    private fun handleSlashCommand(kind: SlashCommandKind, argument: String) {
+        when (kind) {
+            SlashCommandKind.GRILL_ME -> startGrillMe(argument)
+            SlashCommandKind.RESEARCH -> runResearch(argument)
+            SlashCommandKind.PLAN -> runPlanDraftOrRefine(argument)
+            SlashCommandKind.BTW -> askBtwQuestion(argument)
+            SlashCommandKind.LEARN -> proposeLearnedRule(argument)
+            SlashCommandKind.FORK -> forkMission(newTitle = argument.ifBlank { null })
+            SlashCommandKind.FAST -> runFastMode(argument)
+            SlashCommandKind.GOAL -> runGoalMode(argument)
+        }
+    }
+
+    private fun handlePlainPrompt(text: String) {
+        val curr = _uiState.value.activeProject
+        var updated = ensureMissionInitialized(curr, text)
+        updated = appendMessage(
+            updated,
+            AgentMessage(role = MessageRole.USER, content = text)
+        )
+        saveAndUpdateProject(updated)
+
+        if (updated.pendingPlanComments.isNotEmpty() && updated.planArtifact != null) {
+            refinePlanWithPendingComments(text)
+            return
+        }
+
+        when (updated.executionMode) {
+            ExecutionMode.FAST -> dispatchCloudWorkflow(updated, ExecutionMode.FAST, text)
+            ExecutionMode.GOAL -> runGoalPipeline(updated, text)
+            ExecutionMode.REVIEW -> runPlanDraftOrRefine(text, skipAppendUserMessage = true)
+        }
+    }
+
+    fun cancelLocalWorkflow() {
+        activeLocalWorkflowJob?.cancel()
+        activeLocalWorkflowJob = null
+        _uiState.update { it.copy(isLocalWorkflowRunning = false, localWorkflowLabel = "") }
+    }
+
+    // -----------------------------------------------------------------------
+    // /grill-me Interactive Interview Workflow
+    // -----------------------------------------------------------------------
+    fun startGrillMe(topicInput: String = "") {
+        val apiKey = resolveGeminiApiKey()
+        if (apiKey.isBlank()) {
+            appendMissingGeminiKeyError(_uiState.value.activeProject)
+            return
+        }
+        val curr = _uiState.value.activeProject
+        val resolvedTopic = topicInput.trim()
+            .ifBlank { curr.lastPrompt.trim() }
+            .ifBlank { curr.researchBrief?.topic.orEmpty() }
+            .ifBlank { "Short-form vertical video story" }
+
+        var updated = ensureMissionInitialized(curr, resolvedTopic)
+        if (topicInput.isNotBlank()) {
+            updated = appendMessage(
+                updated,
+                AgentMessage(role = MessageRole.USER, content = "/grill-me ${topicInput.trim()}")
+            )
+        }
+        updated = updated.copy(
+            missionStatus = MissionStatus.GRILLING,
+            grillSession = GrillSession(
+                topic = resolvedTopic,
+                isLoadingNext = true
+            )
+        )
+        saveAndUpdateProject(updated)
+        fetchNextGrillStep(updated.id)
+    }
+
+    fun answerGrillQuestion(answer: String) {
+        val clean = answer.trim()
+        if (clean.isBlank()) return
+        val curr = _uiState.value.activeProject
+        val session = curr.grillSession ?: return
+        val q = session.currentQuestion ?: return
+
+        val entry = GrillQaEntry(
+            category = q.category,
+            question = q.prompt,
+            answer = clean,
+            skipped = false
+        )
+        val updatedSession = session.copy(
+            history = session.history + entry,
+            isLoadingNext = true
+        )
+        val updated = curr.copy(grillSession = updatedSession, missionStatus = MissionStatus.GRILLING)
+        saveAndUpdateProject(updated)
+        fetchNextGrillStep(updated.id)
+    }
+
+    fun skipGrillQuestion() {
+        val curr = _uiState.value.activeProject
+        val session = curr.grillSession ?: return
+        val q = session.currentQuestion ?: return
+
+        val entry = GrillQaEntry(
+            category = q.category,
+            question = q.prompt,
+            answer = "Skipped",
+            skipped = true
+        )
+        val updatedSession = session.copy(
+            history = session.history + entry,
+            isLoadingNext = true
+        )
+        val updated = curr.copy(grillSession = updatedSession)
+        saveAndUpdateProject(updated)
+        fetchNextGrillStep(updated.id)
+    }
+
+    fun dismissGrillSession() {
+        val curr = _uiState.value.activeProject
+        val nextStatus = if (curr.planArtifact != null) MissionStatus.NEEDS_REVIEW else MissionStatus.IDLE
+        saveAndUpdateProject(curr.copy(grillSession = null, missionStatus = nextStatus))
+    }
+
+    fun draftPlanFromGrill() {
+        val curr = _uiState.value.activeProject
+        val session = curr.grillSession
+        val topic = session?.topic?.ifBlank { curr.lastPrompt }.orEmpty()
+        saveAndUpdateProject(curr.copy(grillSession = session?.copy(currentQuestion = null)))
+        runPlanDraftOrRefine(instructions = topic, skipAppendUserMessage = true)
+    }
+
+    fun renderNowFromGrill() {
+        val curr = _uiState.value.activeProject
+        val session = curr.grillSession
+        val answersNote = session?.history
+            ?.filter { !it.skipped }
+            ?.joinToString(" | ") { "${it.category}: ${it.answer}" }
+            .orEmpty()
+        val topic = buildString {
+            append(session?.topic?.ifBlank { curr.lastPrompt } ?: curr.name)
+            if (answersNote.isNotBlank()) append("\nDirection: $answersNote")
+        }
+        val cleared = curr.copy(grillSession = null)
+        saveAndUpdateProject(cleared)
+        dispatchCloudWorkflow(cleared, ExecutionMode.FAST, topic)
+    }
+
+    private fun fetchNextGrillStep(projectId: String) {
+        val apiKey = resolveGeminiApiKey()
+        if (apiKey.isBlank()) {
+            appendMissingGeminiKeyError(_uiState.value.activeProject)
+            return
+        }
+        activeLocalWorkflowJob?.cancel()
+        activeLocalWorkflowJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(isLocalWorkflowRunning = true, localWorkflowLabel = "Preparing next question...")
+            }
+            try {
+                val proj = _uiState.value.projects.firstOrNull { it.id == projectId } ?: return@launch
+                val session = proj.grillSession ?: return@launch
+                val res = geminiService.runNextGrillQuestion(
+                    apiKey = apiKey,
+                    preferredModel = proj.selectedGeminiModelId,
+                    topic = session.topic,
+                    history = session.history,
+                    researchBrief = proj.researchBrief,
+                    selectedStack = proj.renderStack,
+                    referenceUrl = proj.referenceUrl,
+                    learnedRules = _uiState.value.learnedRules
+                )
+                val liveProj = _uiState.value.projects.firstOrNull { it.id == projectId } ?: return@launch
+                val liveSession = liveProj.grillSession ?: return@launch
+
+                if (res.isSuccess) {
+                    val step = res.getOrThrow()
+                    val nextSession = liveSession.copy(
+                        currentQuestion = step.nextQuestion,
+                        isAligned = step.isAligned,
+                        alignmentSummary = step.alignmentSummary,
+                        isLoadingNext = false
+                    )
+                    var nextProj = liveProj.copy(grillSession = nextSession)
+                    if (step.isAligned) {
+                        val answeredCount = nextSession.history.count { !it.skipped }
+                        nextProj = appendMessage(
+                            nextProj,
+                            AgentMessage(
+                                role = MessageRole.SYSTEM_EVENT,
+                                kind = MessageKind.STEP_LOG,
+                                content = "Creative direction aligned",
+                                stepSummary = "Grilled · $answeredCount answers",
+                                stepDetails = nextSession.history.map {
+                                    "${it.category}: ${if (it.skipped) "Skipped" else it.answer}"
+                                }
+                            )
+                        )
+                    }
+                    saveAndUpdateProject(nextProj)
+                } else {
+                    val err = HumanErrorFormatter.format(res.exceptionOrNull())
+                    val resetProj = liveProj.copy(
+                        grillSession = liveSession.copy(isLoadingNext = false),
+                        missionStatus = MissionStatus.IDLE
+                    )
+                    saveAndUpdateProject(appendErrorCard(resetProj, err))
+                }
+            } finally {
+                _uiState.update { it.copy(isLocalWorkflowRunning = false, localWorkflowLabel = "") }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // /research Mode (Google Search Grounding + Graceful Fallback)
+    // -----------------------------------------------------------------------
+    fun runResearch(topicInput: String = "", skipAppendUserMessage: Boolean = false) {
+        val apiKey = resolveGeminiApiKey()
+        if (apiKey.isBlank()) {
+            appendMissingGeminiKeyError(_uiState.value.activeProject)
+            return
+        }
+        val curr = _uiState.value.activeProject
+        val topic = topicInput.trim()
+            .ifBlank { curr.lastPrompt.trim() }
+            .ifBlank { curr.name.takeIf { it != "New Mission" && it != "Forge Launch Reel" }.orEmpty() }
+        if (topic.isBlank()) {
+            showMessage("Enter a topic after /research (e.g. /research Nikola Tesla's lost tower).")
+            return
+        }
+
+        var updated = ensureMissionInitialized(curr, topic)
+        if (!skipAppendUserMessage) {
+            updated = appendMessage(
+                updated,
+                AgentMessage(role = MessageRole.USER, content = "/research $topic")
+            )
+        }
+        updated = updated.copy(missionStatus = MissionStatus.RESEARCHING)
+        saveAndUpdateProject(updated)
+
+        activeLocalWorkflowJob?.cancel()
+        activeLocalWorkflowJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(isLocalWorkflowRunning = true, localWorkflowLabel = "Researching with Search grounding...")
+            }
+            try {
+                val proj = _uiState.value.projects.firstOrNull { it.id == updated.id } ?: return@launch
+                val res = geminiService.runResearch(
+                    apiKey = apiKey,
+                    preferredModel = proj.selectedGeminiModelId,
+                    topic = topic,
+                    referenceUrl = proj.referenceUrl,
+                    learnedRules = _uiState.value.learnedRules
+                )
+                val live = _uiState.value.projects.firstOrNull { it.id == updated.id } ?: return@launch
+                if (res.isSuccess) {
+                    val brief = res.getOrThrow()
+                    val stepDetails = buildList {
+                        add(if (brief.groundedWithSearch) "Grounded with Google Search" else "Standard Gemini knowledge pass")
+                        if (brief.searchQueries.isNotEmpty()) add("Queries: ${brief.searchQueries.joinToString(", ")}")
+                        brief.facts.forEach { add("${it.title}: ${it.detail}") }
+                    }
+                    var next = live.copy(
+                        researchBrief = brief,
+                        missionStatus = if (live.planArtifact != null) MissionStatus.NEEDS_REVIEW else MissionStatus.IDLE
+                    )
+                    next = appendMessage(
+                        next,
+                        AgentMessage(
+                            role = MessageRole.SYSTEM_EVENT,
+                            kind = MessageKind.STEP_LOG,
+                            content = brief.summary,
+                            stepSummary = "Researched · ${brief.facts.size} facts",
+                            stepDetails = stepDetails
+                        )
+                    )
+                    next = appendMessage(
+                        next,
+                        AgentMessage(
+                            role = MessageRole.ASSISTANT,
+                            kind = MessageKind.RESEARCH_ARTIFACT,
+                            content = brief.summary
+                        )
+                    )
+                    saveAndUpdateProject(next)
+                } else {
+                    val err = HumanErrorFormatter.format(res.exceptionOrNull())
+                    saveAndUpdateProject(
+                        appendErrorCard(live.copy(missionStatus = MissionStatus.FAILED), err)
+                    )
+                }
+            } finally {
+                _uiState.update { it.copy(isLocalWorkflowRunning = false, localWorkflowLabel = "") }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // /plan & Inline Artifact Comments
+    // -----------------------------------------------------------------------
+    fun runPlanDraftOrRefine(instructions: String = "", skipAppendUserMessage: Boolean = false) {
+        val apiKey = resolveGeminiApiKey()
+        if (apiKey.isBlank()) {
+            appendMissingGeminiKeyError(_uiState.value.activeProject)
+            return
+        }
+        val curr = _uiState.value.activeProject
+        val cleanInst = instructions.trim()
+        val effectiveTopic = cleanInst
+            .ifBlank { curr.lastPrompt.trim() }
+            .ifBlank { curr.researchBrief?.topic.orEmpty() }
+            .ifBlank { curr.grillSession?.topic.orEmpty() }
+        if (effectiveTopic.isBlank() && curr.planArtifact == null) {
+            showMessage("Describe your video concept or run /research first.")
+            return
+        }
+
+        var updated = ensureMissionInitialized(curr, effectiveTopic)
+        if (!skipAppendUserMessage && cleanInst.isNotBlank()) {
+            updated = appendMessage(
+                updated,
+                AgentMessage(role = MessageRole.USER, content = "/plan $cleanInst")
+            )
+        }
+        saveAndUpdateProject(updated)
+
+        activeLocalWorkflowJob?.cancel()
+        activeLocalWorkflowJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(isLocalWorkflowRunning = true, localWorkflowLabel = "Drafting shot-by-shot Plan Artifact...")
+            }
+            try {
+                val proj = _uiState.value.projects.firstOrNull { it.id == updated.id } ?: return@launch
+                val res = geminiService.runPlanDraftOrRefine(
+                    apiKey = apiKey,
+                    preferredModel = proj.selectedGeminiModelId,
+                    project = proj,
+                    instructions = effectiveTopic,
+                    learnedRules = _uiState.value.learnedRules,
+                    existingPlan = proj.planArtifact,
+                    pendingComments = proj.pendingPlanComments
+                )
+                val live = _uiState.value.projects.firstOrNull { it.id == updated.id } ?: return@launch
+                if (res.isSuccess) {
+                    val plan = res.getOrThrow()
+                    val syncedStoryboard = syncPlanToStoryboard(plan, live)
+                    var next = live.copy(
+                        name = if (ProjectLifecycle.shouldAutoRenameStarter(live)) plan.title else live.name,
+                        planArtifact = plan,
+                        storyboard = syncedStoryboard,
+                        pendingPlanComments = emptyList(),
+                        missionStatus = MissionStatus.NEEDS_REVIEW
+                    )
+                    next = appendMessage(
+                        next,
+                        AgentMessage(
+                            role = MessageRole.SYSTEM_EVENT,
+                            kind = MessageKind.STEP_LOG,
+                            content = "Plan Artifact rev ${plan.revision}",
+                            stepSummary = "Planned · ${plan.beats.size} beats",
+                            stepDetails = listOf(
+                                "Stack: ${plan.selectedStack.label}",
+                                "Characters: ${plan.characters.size}",
+                                plan.logline
+                            ).filter { it.isNotBlank() }
+                        )
+                    )
+                    next = appendMessage(
+                        next,
+                        AgentMessage(
+                            role = MessageRole.ASSISTANT,
+                            kind = MessageKind.PLAN_ARTIFACT,
+                            content = plan.logline.ifBlank { plan.title }
+                        )
+                    )
+                    saveAndUpdateProject(next)
+                } else {
+                    val err = HumanErrorFormatter.format(res.exceptionOrNull())
+                    saveAndUpdateProject(appendErrorCard(live, err))
+                }
+            } finally {
+                _uiState.update { it.copy(isLocalWorkflowRunning = false, localWorkflowLabel = "") }
+            }
+        }
+    }
+
+    fun addPlanComment(beatIndex: Int?, targetLabel: String, commentText: String) {
+        val clean = commentText.trim()
+        if (clean.isBlank()) return
+        val curr = _uiState.value.activeProject
+        val newComment = PlanComment(
+            beatIndex = beatIndex,
+            targetLabel = targetLabel,
+            commentText = clean
+        )
+        saveAndUpdateProject(curr.copy(pendingPlanComments = curr.pendingPlanComments + newComment))
+    }
+
+    fun removePlanComment(commentId: String) {
+        val curr = _uiState.value.activeProject
+        saveAndUpdateProject(
+            curr.copy(pendingPlanComments = curr.pendingPlanComments.filterNot { it.id == commentId })
+        )
+    }
+
+    fun clearPendingPlanComments() {
+        val curr = _uiState.value.activeProject
+        saveAndUpdateProject(curr.copy(pendingPlanComments = emptyList()))
+    }
+
+    fun refinePlanWithPendingComments(extraInstruction: String = "") {
+        val curr = _uiState.value.activeProject
+        if (curr.pendingPlanComments.isEmpty() && extraInstruction.isBlank()) return
+        val note = if (extraInstruction.isNotBlank()) extraInstruction else "Apply the pending inline beat comments."
+        runPlanDraftOrRefine(instructions = note, skipAppendUserMessage = true)
+    }
+
+    fun proceedWithPlanArtifact() {
+        val curr = _uiState.value.activeProject
+        val locked = curr.planArtifact?.copy(isLocked = true)
+        val updated = curr.copy(
+            planArtifact = locked,
+            pendingPlanComments = emptyList(),
+            grillSession = null
+        )
+        saveAndUpdateProject(updated)
+        closeArtifactsSheet()
+
+        val topic = updated.lastPrompt
+            .ifBlank { locked?.title.orEmpty() }
+            .ifBlank { updated.name }
+        dispatchCloudWorkflow(
+            project = updated,
+            mode = updated.executionMode,
+            topicInput = topic
+        )
+    }
+
+    // -----------------------------------------------------------------------
+    // /btw Lightweight Side Questions (Isolated from thread & active render)
+    // -----------------------------------------------------------------------
+    fun askBtwQuestion(questionInput: String) {
+        val question = questionInput.trim()
+        if (question.isBlank()) {
+            showMessage("Type a question after /btw (e.g. /btw how long should this hook be?).")
+            return
+        }
+        val apiKey = resolveGeminiApiKey()
+        if (apiKey.isBlank()) {
+            _uiState.update {
+                it.copy(
+                    btwOverlay = BtwOverlayState(
+                        question = question,
+                        isLoading = false,
+                        error = HumanErrorFormatter.formatRawMessage("Gemini API key is missing.")
+                    )
+                )
+            }
+            return
+        }
+
+        val snapshotProject = _uiState.value.activeProject
+        activeBtwJob?.cancel()
+        _uiState.update {
+            it.copy(btwOverlay = BtwOverlayState(question = question, isLoading = true))
+        }
+
+        activeBtwJob = viewModelScope.launch {
+            val res = geminiService.runBtwQuestion(
+                apiKey = apiKey,
+                preferredModel = snapshotProject.selectedGeminiModelId,
+                question = question,
+                project = snapshotProject
+            )
+            _uiState.update { state ->
+                if (res.isSuccess) {
+                    state.copy(
+                        btwOverlay = BtwOverlayState(
+                            question = question,
+                            answer = res.getOrThrow(),
+                            isLoading = false
+                        )
+                    )
+                } else {
+                    state.copy(
+                        btwOverlay = BtwOverlayState(
+                            question = question,
+                            isLoading = false,
+                            error = HumanErrorFormatter.format(res.exceptionOrNull())
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun dismissBtwOverlay() {
+        activeBtwJob?.cancel()
+        _uiState.update { it.copy(btwOverlay = null) }
+    }
+
+    // -----------------------------------------------------------------------
+    // /learn Persistent Rules
+    // -----------------------------------------------------------------------
+    fun proposeLearnedRule(feedbackInput: String) {
+        val curr = _uiState.value.activeProject
+        val feedback = feedbackInput.trim()
+            .ifBlank {
+                curr.pendingPlanComments.joinToString("; ") { "${it.targetLabel}: ${it.commentText}" }
+            }
+            .ifBlank {
+                curr.messages.lastOrNull { it.role == MessageRole.USER }?.content.orEmpty()
+            }
+        if (feedback.isBlank()) {
+            showMessage("Share feedback after /learn (e.g. /learn keep captions under 4 words).")
+            return
+        }
+
+        val apiKey = resolveGeminiApiKey()
+        var updated = appendMessage(
+            curr,
+            AgentMessage(role = MessageRole.USER, content = "/learn $feedback")
+        )
+        saveAndUpdateProject(updated)
+
+        if (apiKey.isBlank()) {
+            val fallbackProposal = RuleProposal(
+                title = feedback.split(" ").take(5).joinToString(" "),
+                ruleText = feedback,
+                category = "Director",
+                sourceFeedback = feedback
+            )
+            updated = updated.copy(ruleProposals = updated.ruleProposals + fallbackProposal)
+            updated = appendMessage(
+                updated,
+                AgentMessage(
+                    role = MessageRole.ASSISTANT,
+                    kind = MessageKind.RULE_PROPOSAL,
+                    content = fallbackProposal.ruleText,
+                    ruleProposalId = fallbackProposal.id
+                )
+            )
+            saveAndUpdateProject(updated)
+            return
+        }
+
+        activeLocalWorkflowJob?.cancel()
+        activeLocalWorkflowJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(isLocalWorkflowRunning = true, localWorkflowLabel = "Distilling persistent /learn rule...")
+            }
+            try {
+                val res = geminiService.runLearnRuleExtraction(
+                    apiKey = apiKey,
+                    preferredModel = updated.selectedGeminiModelId,
+                    feedback = feedback,
+                    project = updated
+                )
+                val live = _uiState.value.projects.firstOrNull { it.id == updated.id } ?: return@launch
+                if (res.isSuccess) {
+                    val proposal = res.getOrThrow()
+                    var next = live.copy(ruleProposals = live.ruleProposals + proposal)
+                    next = appendMessage(
+                        next,
+                        AgentMessage(
+                            role = MessageRole.ASSISTANT,
+                            kind = MessageKind.RULE_PROPOSAL,
+                            content = proposal.ruleText,
+                            ruleProposalId = proposal.id
+                        )
+                    )
+                    saveAndUpdateProject(next)
+                } else {
+                    val err = HumanErrorFormatter.format(res.exceptionOrNull())
+                    saveAndUpdateProject(appendErrorCard(live, err))
+                }
+            } finally {
+                _uiState.update { it.copy(isLocalWorkflowRunning = false, localWorkflowLabel = "") }
+            }
+        }
+    }
+
+    fun acceptRuleProposal(proposalId: String, editedRuleText: String? = null) {
+        val curr = _uiState.value.activeProject
+        val proposal = curr.ruleProposals.firstOrNull { it.id == proposalId } ?: return
+        val ruleBody = editedRuleText?.trim()?.takeIf { it.isNotBlank() } ?: proposal.ruleText
+
+        val newRule = LearnedRule(
+            title = proposal.title,
+            ruleText = ruleBody,
+            category = proposal.category,
+            enabled = true
+        )
+        val nextRules = listOf(newRule) + _uiState.value.learnedRules
+        persistLearnedRules(nextRules)
+
+        val updatedProposals = curr.ruleProposals.map {
+            if (it.id == proposalId) it.copy(ruleText = ruleBody, status = ProposalStatus.SAVED) else it
+        }
+        saveAndUpdateProject(curr.copy(ruleProposals = updatedProposals))
+        showMessage("Saved persistent rule \"${newRule.title}\"")
+    }
+
+    fun dismissRuleProposal(proposalId: String) {
+        val curr = _uiState.value.activeProject
+        val updatedProposals = curr.ruleProposals.map {
+            if (it.id == proposalId) it.copy(status = ProposalStatus.DISMISSED) else it
+        }
+        saveAndUpdateProject(curr.copy(ruleProposals = updatedProposals))
+    }
+
+    fun addManualRule(title: String, category: String, ruleText: String) {
+        val cleanText = ruleText.trim()
+        if (cleanText.isBlank()) return
+        val cleanTitle = title.trim().ifBlank {
+            cleanText.split(" ").take(4).joinToString(" ")
+        }
+        val rule = LearnedRule(
+            title = cleanTitle,
+            ruleText = cleanText,
+            category = category.ifBlank { "Director" },
+            enabled = true
+        )
+        persistLearnedRules(listOf(rule) + _uiState.value.learnedRules)
+        showMessage("Rule added")
+    }
+
+    fun toggleRuleEnabled(ruleId: String, enabled: Boolean) {
+        val next = _uiState.value.learnedRules.map {
+            if (it.id == ruleId) it.copy(enabled = enabled) else it
+        }
+        persistLearnedRules(next)
+    }
+
+    fun deleteLearnedRule(ruleId: String) {
+        val next = _uiState.value.learnedRules.filterNot { it.id == ruleId }
+        persistLearnedRules(next)
+    }
+
+    private fun persistLearnedRules(rules: List<LearnedRule>) {
+        _uiState.update { it.copy(learnedRules = rules) }
+        viewModelScope.launch {
+            settingsStore.saveLearnedRules(rules)
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // /fast, /goal & Cloud Workflow Dispatch (HackerNext/forge-render-engine)
+    // -----------------------------------------------------------------------
+    private fun runFastMode(promptArg: String) {
+        val curr = _uiState.value.activeProject
+        val topic = promptArg.trim()
+            .ifBlank { curr.lastPrompt.trim() }
+            .ifBlank { curr.planArtifact?.title.orEmpty() }
+        if (topic.isBlank()) {
+            showMessage("Add a prompt after /fast (e.g. /fast dark noir detective story).")
+            return
+        }
+        var updated = ensureMissionInitialized(curr, topic).copy(executionMode = ExecutionMode.FAST)
+        if (promptArg.isNotBlank()) {
+            updated = appendMessage(updated, AgentMessage(role = MessageRole.USER, content = "/fast $topic"))
+        }
+        saveAndUpdateProject(updated)
+        dispatchCloudWorkflow(updated, ExecutionMode.FAST, topic)
+    }
+
+    private fun runGoalMode(promptArg: String) {
+        val curr = _uiState.value.activeProject
+        val topic = promptArg.trim()
+            .ifBlank { curr.lastPrompt.trim() }
+            .ifBlank { curr.name.takeIf { it != "New Mission" && it != "Forge Launch Reel" }.orEmpty() }
+        if (topic.isBlank()) {
+            showMessage("Add a goal prompt after /goal.")
+            return
+        }
+        var updated = ensureMissionInitialized(curr, topic).copy(executionMode = ExecutionMode.GOAL)
+        if (promptArg.isNotBlank()) {
+            updated = appendMessage(updated, AgentMessage(role = MessageRole.USER, content = "/goal $topic"))
+        }
+        saveAndUpdateProject(updated)
+        runGoalPipeline(updated, topic)
+    }
+
+    private fun runGoalPipeline(initialProject: ForgeProject, topic: String) {
+        val apiKey = resolveGeminiApiKey()
+        if (apiKey.isBlank()) {
+            // If Gemini key isn't set on-device, dispatch directly to cloud so cloud engine handles everything.
+            dispatchCloudWorkflow(initialProject, ExecutionMode.GOAL, topic)
+            return
+        }
+
+        activeLocalWorkflowJob?.cancel()
+        activeLocalWorkflowJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(isLocalWorkflowRunning = true, localWorkflowLabel = "Goal mode: Researching & planning...")
+            }
+            var working = initialProject.copy(missionStatus = MissionStatus.RESEARCHING)
+            saveAndUpdateProject(working)
+            try {
+                // Step 1: /research
+                val researchRes = geminiService.runResearch(
+                    apiKey = apiKey,
+                    preferredModel = working.selectedGeminiModelId,
+                    topic = topic,
+                    referenceUrl = working.referenceUrl,
+                    learnedRules = _uiState.value.learnedRules
+                )
+                if (researchRes.isSuccess) {
+                    val brief = researchRes.getOrThrow()
+                    working = working.copy(researchBrief = brief)
+                    working = appendMessage(
+                        working,
+                        AgentMessage(
+                            role = MessageRole.SYSTEM_EVENT,
+                            kind = MessageKind.STEP_LOG,
+                            content = brief.summary,
+                            stepSummary = "Researched · ${brief.facts.size} facts",
+                            stepDetails = brief.facts.map { "${it.title}: ${it.detail}" }
+                        )
+                    )
+                    working = appendMessage(
+                        working,
+                        AgentMessage(
+                            role = MessageRole.ASSISTANT,
+                            kind = MessageKind.RESEARCH_ARTIFACT,
+                            content = brief.summary
+                        )
+                    )
+                    saveAndUpdateProject(working)
+                }
+
+                // Step 2: /plan
+                _uiState.update { it.copy(localWorkflowLabel = "Goal mode: Locking shot-by-shot plan...") }
+                val planRes = geminiService.runPlanDraftOrRefine(
+                    apiKey = apiKey,
+                    preferredModel = working.selectedGeminiModelId,
+                    project = working,
+                    instructions = topic,
+                    learnedRules = _uiState.value.learnedRules,
+                    existingPlan = working.planArtifact,
+                    pendingComments = working.pendingPlanComments
+                )
+                if (planRes.isSuccess) {
+                    val plan = planRes.getOrThrow().copy(isLocked = true)
+                    working = working.copy(
+                        planArtifact = plan,
+                        storyboard = syncPlanToStoryboard(plan, working),
+                        pendingPlanComments = emptyList()
+                    )
+                    working = appendMessage(
+                        working,
+                        AgentMessage(
+                            role = MessageRole.SYSTEM_EVENT,
+                            kind = MessageKind.STEP_LOG,
+                            content = "Locked Plan Artifact rev ${plan.revision}",
+                            stepSummary = "Planned · ${plan.beats.size} beats",
+                            stepDetails = listOf("Stack: ${plan.selectedStack.label}", plan.logline).filter { it.isNotBlank() }
+                        )
+                    )
+                    working = appendMessage(
+                        working,
+                        AgentMessage(
+                            role = MessageRole.ASSISTANT,
+                            kind = MessageKind.PLAN_ARTIFACT,
+                            content = plan.logline.ifBlank { plan.title }
+                        )
+                    )
+                    saveAndUpdateProject(working)
+                } else {
+                    val err = HumanErrorFormatter.format(planRes.exceptionOrNull())
+                    saveAndUpdateProject(appendErrorCard(working, err))
+                    return@launch
+                }
+            } finally {
+                _uiState.update { it.copy(isLocalWorkflowRunning = false, localWorkflowLabel = "") }
+            }
+
+            // Step 3: Auto-dispatch to Cloud Workflow
+            dispatchCloudWorkflow(working, ExecutionMode.GOAL, topic)
+        }
+    }
+
+    fun triggerCloudRender(topicInput: String = "", preserveWorkspace: Boolean = false) {
+        val curr = _uiState.value.activeProject
+        val topic = topicInput.trim()
+            .ifBlank { curr.lastPrompt.trim() }
+            .ifBlank { curr.planArtifact?.title.orEmpty() }
+            .ifBlank { curr.name }
+        dispatchCloudWorkflow(curr, curr.executionMode, topic)
+    }
+
+    fun launchFullCloudPipeline(topicInput: String = "", preserveWorkspace: Boolean = false) {
+        triggerCloudRender(topicInput = topicInput, preserveWorkspace = preserveWorkspace)
+    }
+
+    private fun dispatchCloudWorkflow(
+        project: ForgeProject,
+        mode: ExecutionMode,
+        topicInput: String
+    ) {
+        val state = _uiState.value
+        if (state.isDispatchingRender || activeRenderJob?.isActive == true) {
+            showMessage("A cloud render is already running. Use /btw for side questions.")
+            return
+        }
+
+        val gh = state.engineSettings.toGitHubConfig()
+        if (!gh.isConfigured()) {
+            val err = HumanErrorFormatter.formatRawMessage("GitHub configuration incomplete. Token required.")
+            saveAndUpdateProject(appendErrorCard(project.copy(missionStatus = MissionStatus.FAILED), err))
+            return
+        }
+
+        val activeRules = state.learnedRules.filter { it.enabled }
+        val plan = project.planArtifact
+        val compactPlanSummary = plan?.toCompactSummary(activeRules)
+            ?: buildString {
+                if (activeRules.isNotEmpty()) {
+                    appendLine("Active Rules: " + activeRules.joinToString(" | ") { it.ruleText.take(100) })
+                }
+            }.trim()
+
+        val enrichedPrompt = buildString {
+            append(topicInput.trim().ifBlank { project.name })
+            if (compactPlanSummary.isNotBlank()) {
+                append("\n\n=== LOCKED PLAN & RULES ===\n")
+                append(compactPlanSummary.take(3500))
+            }
+        }
+
+        val jobId = "fg_${System.currentTimeMillis().toString().takeLast(7)}_${UUID.randomUUID().toString().take(4)}"
+        val dispatchExtras = linkedMapOf(
+            "stack_mode" to project.renderStack.cliValue,
+            "execution_mode" to mode.cliValue,
+            "reference_url" to project.referenceUrl.trim(),
+            "model_id" to GeminiLlmClient.normalizeModelId(project.selectedGeminiModelId),
+            "plan_summary" to compactPlanSummary.take(3500)
+        )
+
+        val preDispatchProject = project.copy(
+            lastPrompt = topicInput.trim().ifBlank { project.lastPrompt },
+            executionMode = mode,
+            missionStatus = MissionStatus.RENDERING
+        )
+        saveAndUpdateProject(preDispatchProject)
+
+        activeRenderJob = viewModelScope.launch {
+            try {
+                _uiState.update {
+                    it.copy(
+                        isDispatchingRender = true,
+                        agentPhase = AgentPhase.RENDERING_CLOUD,
+                        agentStatusMessage = "Dispatching ${project.renderStack.shortLabel} to ${gh.repoSlug()}..."
+                    )
+                }
+
+                val (textFiles, base64Files) = CloudEngineTemplates.buildMissionDispatchBundle(
+                    workspaceDir = gh.workspaceDir,
+                    enabledSkills = state.skills,
+                    brandKit = state.activeBrandKit,
+                    learnedRules = state.learnedRules,
+                    jobId = jobId,
+                    project = preDispatchProject,
+                    topic = enrichedPrompt,
+                    planArtifact = plan,
+                    researchBrief = preDispatchProject.researchBrief,
+                    executionMode = mode
+                )
+
+                val result = orchestrator.dispatchDirectorCloudBundle(
+                    project = preDispatchProject,
+                    gitHubConfig = gh,
+                    textFiles = textFiles,
+                    base64Files = base64Files,
+                    jobId = jobId,
+                    topic = enrichedPrompt,
+                    dispatchExtras = dispatchExtras,
+                    onProjectUpdated = { updated -> saveAndUpdateProject(updated) },
+                    onStatus = { status ->
+                        _uiState.update {
+                            it.copy(
+                                agentPhase = AgentPhase.RENDERING_CLOUD,
+                                agentStatusMessage = status
+                            )
+                        }
+                    }
+                )
+
+                result.exceptionOrNull()?.let { err ->
+                    if (err is CancellationException) throw err
+                }
+
+                val latestProj = _uiState.value.projects.firstOrNull { it.id == preDispatchProject.id }
+                    ?: preDispatchProject
+
+                if (result.isSuccess) {
+                    val finishedProj = result.getOrThrow()
+                    val latestJob = finishedProj.renderJobs.firstOrNull()
+                    val stepDetails = latestJob?.steps?.map { st ->
+                        val mark = if (st.conclusion == "success") "done" else st.status
+                        "${st.number}. ${st.name} ($mark)"
+                    }.orEmpty()
+
+                    var finalized = finishedProj.copy(missionStatus = MissionStatus.DONE)
+                    finalized = appendMessage(
+                        finalized,
+                        AgentMessage(
+                            role = MessageRole.SYSTEM_EVENT,
+                            kind = MessageKind.STEP_LOG,
+                            content = "Cloud render completed",
+                            stepSummary = "Rendering · ${finalized.renderStack.shortLabel}",
+                            stepDetails = stepDetails,
+                            runId = latestJob?.runId
+                        )
+                    )
+                    finalized = appendMessage(
+                        finalized,
+                        AgentMessage(
+                            role = MessageRole.ASSISTANT,
+                            kind = MessageKind.VIDEO_ARTIFACT,
+                            content = latestJob?.qaReport?.verdict?.ifBlank { null }
+                                ?: "Render ready for review and export.",
+                            runId = latestJob?.runId
+                        )
+                    )
+                    saveAndUpdateProject(finalized)
+                    _uiState.update {
+                        it.copy(
+                            agentPhase = AgentPhase.COMPLETED,
+                            agentStatusMessage = "Video ready",
+                            snackbarMessage = "Render complete!"
+                        )
+                    }
+                } else {
+                    val formatted = HumanErrorFormatter.format(result.exceptionOrNull())
+                    val failedProj = appendErrorCard(
+                        latestProj.copy(missionStatus = MissionStatus.FAILED),
+                        formatted
+                    )
+                    saveAndUpdateProject(failedProj)
+                    _uiState.update {
+                        it.copy(
+                            agentPhase = AgentPhase.ERROR,
+                            agentStatusMessage = formatted.title
+                        )
+                    }
+                }
+                refreshRemoteRuns()
+            } finally {
+                _uiState.update { it.copy(isDispatchingRender = false) }
+            }
+        }
+    }
+
+    fun cancelActiveRender() {
+        activeRenderJob?.cancel()
+        activeRenderJob = null
+        orchestrator.resolvePendingApproval(false)
+        val curr = _uiState.value.activeProject
+        saveAndUpdateProject(curr.copy(missionStatus = MissionStatus.IDLE))
+        _uiState.update {
+            it.copy(
+                agentPhase = AgentPhase.IDLE,
+                agentStatusMessage = "Cancelled",
+                isDispatchingRender = false
+            )
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Skill & Brand Vault Operations (Rules & Skills Screen)
     // -----------------------------------------------------------------------
     fun toggleSkillEnabled(skillId: String, enabled: Boolean) {
         val next = _uiState.value.skills.map {
@@ -226,7 +1487,7 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
             files = listOf(
                 SkillFileEntry(
                     relativePath = "SKILL.md",
-                    content = "---\nname: $slug\ndescription: Custom motion & editing rules for $cleanName\n---\n\n# $cleanName\n\n1. Add your director rules here.\n"
+                    content = "---\nname: $slug\ndescription: Custom director rules for $cleanName\n---\n\n# $cleanName\n\n1. Add your director rules here.\n"
                 )
             )
         )
@@ -238,12 +1499,12 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
     fun deleteSkill(skillId: String) {
         val target = _uiState.value.skills.firstOrNull { it.id == skillId } ?: return
         if (target.isBuiltIn) {
-            showMessage("Built-in production skills can be toggled OFF rather than deleted.")
+            showMessage("Built-in skills can be switched off instead of deleted.")
             return
         }
         val next = _uiState.value.skills.filterNot { it.id == skillId }
         skillVaultRepo.saveSkills(next)
-        _uiState.update { it.copy(skills = next, snackbarMessage = "Removed skill '${target.name}'") }
+        _uiState.update { it.copy(skills = next, snackbarMessage = "Removed '${target.name}'") }
     }
 
     fun importSkillDocuments(uris: List<Uri>) {
@@ -261,13 +1522,11 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
                     state.copy(
                         isImportingSkill = false,
                         skills = merged,
-                        snackbarMessage = "Imported ${imported.size} skill pack(s) into Vault!"
+                        snackbarMessage = "Imported ${imported.size} skill pack(s)"
                     )
                 } else {
-                    state.copy(
-                        isImportingSkill = false,
-                        snackbarMessage = "Import error: ${result.exceptionOrNull()?.message}"
-                    )
+                    val err = HumanErrorFormatter.format(result.exceptionOrNull())
+                    state.copy(isImportingSkill = false, snackbarMessage = err.message)
                 }
             }
         }
@@ -291,13 +1550,11 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
                     state.copy(
                         isImportingSkill = false,
                         skills = merged,
-                        snackbarMessage = "Fetched ${imported.size} skill(s) from $repoInput"
+                        snackbarMessage = "Imported ${imported.size} skill(s) from $repoInput"
                     )
                 } else {
-                    state.copy(
-                        isImportingSkill = false,
-                        snackbarMessage = "GitHub skill import failed: ${res.exceptionOrNull()?.message?.take(120)}"
-                    )
+                    val err = HumanErrorFormatter.format(res.exceptionOrNull())
+                    state.copy(isImportingSkill = false, snackbarMessage = err.message)
                 }
             }
         }
@@ -329,7 +1586,7 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
             val bytes = getApplication<Application>().contentResolver.openInputStream(uri)?.use { it.readBytes() }
                 ?: return@launch
             if (bytes.size > 1_500_000) {
-                showMessage("Logo image too large (keep under 1.5 MB).")
+                showMessage("Logo image must be under 1.5 MB.")
                 return@launch
             }
             val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
@@ -339,529 +1596,7 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // -----------------------------------------------------------------------
-    // Project & Director Controls
-    // -----------------------------------------------------------------------
-    fun selectProject(projectId: String) {
-        val currentState = _uiState.value
-        if (currentState.activeProjectId != projectId &&
-            (activeAgentJob?.isActive == true || currentState.isDispatchingRender)
-        ) {
-            showMessage("Wait for the current reel render to finish before switching projects.")
-            return
-        }
-        _uiState.update { state ->
-            val target = state.projects.firstOrNull { it.id == projectId } ?: return@update state
-            val (phase, status) = if (state.activeProjectId == projectId &&
-                (activeAgentJob?.isActive == true || state.isDispatchingRender)
-            ) {
-                state.agentPhase to state.agentStatusMessage
-            } else {
-                ProjectLifecycle.deriveAgentPhaseForProject(target)
-            }
-            state.copy(
-                activeProjectId = projectId,
-                agentPhase = phase,
-                agentStatusMessage = status,
-                selectedCodeFilePath = target.files.firstOrNull { it.path == "src/MainVideo.tsx" }?.path
-                    ?: target.files.firstOrNull()?.path.orEmpty(),
-                validationReport = null
-            )
-        }
-    }
-
-    fun openProjectInTab(projectId: String, tab: ForgeTab) {
-        val currentState = _uiState.value
-        if (currentState.activeProjectId != projectId &&
-            (activeAgentJob?.isActive == true || currentState.isDispatchingRender)
-        ) {
-            showMessage("Wait for the current reel render to finish before switching projects.")
-            return
-        }
-        selectProject(projectId)
-        selectTab(tab)
-    }
-
-    fun openProjectFileInCodeEditor(projectId: String, filePath: String) {
-        val currentState = _uiState.value
-        if (currentState.activeProjectId != projectId &&
-            (activeAgentJob?.isActive == true || currentState.isDispatchingRender)
-        ) {
-            showMessage("Wait for the current reel render to finish before switching projects.")
-            return
-        }
-        selectProject(projectId)
-        _uiState.update { state ->
-            state.copy(
-                selectedCodeFilePath = filePath,
-                activeTab = ForgeTab.MONITOR,
-                openStudioCodeTabRequest = state.openStudioCodeTabRequest + 1
-            )
-        }
-    }
-
-    fun createNewProject(
-        name: String,
-        aspectRatio: VideoAspectRatio = VideoAspectRatio.PORTRAIT_9_16,
-        durationSec: Int = 20,
-        renderMode: RenderMode = RenderMode.REMOTION_THEN_FFMPEG
-    ) {
-        if (activeAgentJob?.isActive == true || _uiState.value.isDispatchingRender) {
-            showMessage("Wait for the current reel render to finish first.")
-            return
-        }
-        val cleanName = name.trim().ifBlank { "New Reel" }
-        val newProj = CloudEngineTemplates.createStarterProject(
-            name = cleanName,
-            aspectRatio = aspectRatio,
-            durationSec = durationSec,
-            renderMode = renderMode
-        )
-        projectStore.saveProject(newProj)
-        _uiState.update { state ->
-            state.copy(
-                projects = listOf(newProj) + state.projects,
-                activeProjectId = newProj.id,
-                agentPhase = AgentPhase.IDLE,
-                agentStatusMessage = "Ready",
-                selectedCodeFilePath = "src/MainVideo.tsx",
-                validationReport = null,
-                snackbarMessage = "Created project '$cleanName'"
-            )
-        }
-    }
-
-    fun deleteProject(projectId: String) {
-        val state = _uiState.value
-        val target = state.projects.firstOrNull { it.id == projectId } ?: return
-        val deletingActive = state.activeProjectId == projectId
-        if (deletingActive && (activeAgentJob?.isActive == true || state.isDispatchingRender)) {
-            activeAgentJob?.cancel()
-            activeAgentJob = null
-            orchestrator.resolvePendingApproval(false)
-        }
-
-        projectStore.deleteProject(target)
-        val outcome = ProjectLifecycle.deleteProjectFromList(
-            projects = state.projects,
-            activeProjectId = state.activeProjectId,
-            deleteId = projectId
-        )
-        if (outcome.createdFallbackStarter) {
-            projectStore.saveProject(outcome.nextActiveProject)
-        }
-
-        _uiState.update { current ->
-            val nextActive = outcome.nextActiveProject
-            val (nextPhase, nextStatus) = if (deletingActive) {
-                ProjectLifecycle.deriveAgentPhaseForProject(nextActive)
-            } else {
-                current.agentPhase to current.agentStatusMessage
-            }
-            current.copy(
-                projects = outcome.remainingProjects,
-                activeProjectId = nextActive.id,
-                agentPhase = nextPhase,
-                agentStatusMessage = nextStatus,
-                isDispatchingRender = if (deletingActive) false else current.isDispatchingRender,
-                selectedCodeFilePath = if (deletingActive) {
-                    nextActive.files.firstOrNull { it.path == "src/MainVideo.tsx" }?.path
-                        ?: nextActive.files.firstOrNull()?.path.orEmpty()
-                } else {
-                    current.selectedCodeFilePath
-                },
-                validationReport = if (deletingActive) null else current.validationReport,
-                snackbarMessage = "Deleted '${target.name}'"
-            )
-        }
-    }
-
-    fun applyStarterTemplate(template: StarterTemplate) {
-        val curr = _uiState.value.activeProject
-        val mode = if (template.renderMode == RenderMode.FFMPEG_ONLY) {
-            DirectorMode.FOOTAGE_ASSETS
-        } else {
-            DirectorMode.AUTONOMOUS
-        }
-        saveAndUpdateProject(
-            curr.copy(
-                directorMode = mode,
-                aspectRatio = template.aspectRatio,
-                durationSec = template.durationSec,
-                renderMode = template.renderMode
-            )
-        )
-    }
-
-    fun updateProjectSpecs(
-        directorMode: DirectorMode? = null,
-        aspectRatio: VideoAspectRatio? = null,
-        fps: Int? = null,
-        durationSec: Int? = null,
-        voiceId: String? = null,
-        codec: RenderCodec? = null,
-        renderMode: RenderMode? = null,
-        executionMode: ExecutionMode? = null
-    ) {
-        val curr = _uiState.value.activeProject
-        val nextDirector = directorMode ?: curr.directorMode
-        val derivedRenderMode = renderMode ?: when (nextDirector) {
-            DirectorMode.AUTONOMOUS -> RenderMode.REMOTION_THEN_FFMPEG
-            DirectorMode.FOOTAGE_ASSETS -> RenderMode.FFMPEG_ONLY
-        }
-        saveAndUpdateProject(
-            curr.copy(
-                directorMode = nextDirector,
-                aspectRatio = aspectRatio ?: curr.aspectRatio,
-                fps = fps ?: curr.fps,
-                durationSec = durationSec ?: curr.durationSec,
-                voiceId = voiceId ?: curr.voiceId,
-                codec = codec ?: curr.codec,
-                renderMode = derivedRenderMode,
-                executionMode = executionMode ?: curr.executionMode
-            )
-        )
-    }
-
-    fun importAttachment(uri: Uri) {
-        viewModelScope.launch {
-            val curr = _uiState.value.activeProject
-            val att = projectStore.importAttachment(curr.id, uri)
-            if (att == null) {
-                showMessage("Failed to import selected media file.")
-                return@launch
-            }
-            var updated = curr.copy(attachments = curr.attachments + att)
-            if (updated.ffmpegPipeline.inputAssetPath.isBlank() && att.kind.name == "VIDEO") {
-                val nextPipeline = updated.ffmpegPipeline.copy(inputAssetPath = att.repoRelativePath)
-                val pipelineJson = prettyJson.encodeToString(nextPipeline)
-                val nextFiles = updated.files.filterNot { it.path == "ffmpeg/pipeline.json" } +
-                    WorkspaceFile("ffmpeg/pipeline.json", pipelineJson)
-                updated = updated.copy(ffmpegPipeline = nextPipeline, files = nextFiles.sortedBy { it.path })
-            }
-            saveAndUpdateProject(updated)
-            showMessage("Staged ${att.displayName} -> public/staging/")
-        }
-    }
-
-    fun removeAttachment(attachmentId: String) {
-        val curr = _uiState.value.activeProject
-        saveAndUpdateProject(curr.copy(attachments = curr.attachments.filterNot { it.id == attachmentId }))
-    }
-
-    // -----------------------------------------------------------------------
-    // Autonomous Agent & 5-Stage Cloud Pipeline Launch
-    // -----------------------------------------------------------------------
-    private fun prepareProjectForNewPrompt(prompt: String, preserveWorkspace: Boolean): ForgeProject {
-        val state = _uiState.value
-        val current = state.activeProject
-        val cleanPrompt = prompt.trim()
-
-        if (!preserveWorkspace && cleanPrompt.isNotBlank() &&
-            ProjectLifecycle.isReelCompletedOrFailed(current, state.agentPhase)
-        ) {
-            val freshProj = ProjectLifecycle.createProjectFromCurrentSpecs(current, cleanPrompt)
-            projectStore.saveProject(freshProj)
-            _uiState.update { currentUi ->
-                currentUi.copy(
-                    projects = listOf(freshProj) + currentUi.projects,
-                    activeProjectId = freshProj.id,
-                    agentPhase = AgentPhase.IDLE,
-                    agentStatusMessage = "Ready",
-                    selectedCodeFilePath = freshProj.files.firstOrNull { it.path == "src/MainVideo.tsx" }?.path
-                        ?: freshProj.files.firstOrNull()?.path.orEmpty(),
-                    validationReport = null
-                )
-            }
-            return freshProj
-        }
-
-        if (!preserveWorkspace && cleanPrompt.isNotBlank()) {
-            var updated = current
-            if (ProjectLifecycle.shouldAutoRenameStarter(updated)) {
-                updated = updated.copy(name = ProjectLifecycle.deriveProjectTitleFromPrompt(cleanPrompt))
-            }
-            if (!updated.activeVideoPath.isNullOrBlank()) {
-                updated = updated.copy(activeVideoPath = null)
-            }
-            if (updated != current) {
-                saveAndUpdateProject(updated)
-            }
-            return updated
-        }
-
-        return current
-    }
-
-    fun submitAgentPrompt(prompt: String) {
-        val trimmed = prompt.trim()
-        if (trimmed.isBlank()) return
-        val state = _uiState.value
-        if (activeAgentJob?.isActive == true || state.isDispatchingRender) {
-            showMessage("A Director or Cloud Engine run is already active.")
-            return
-        }
-
-        val targetProject = prepareProjectForNewPrompt(prompt = trimmed, preserveWorkspace = false)
-        val armedSkillsSummary = state.skills.filter { it.enabled }.joinToString(", ") { it.slug }
-        val directorContextNote = "[Armed Skills: $armedSkillsSummary | BrandKit: ${state.activeBrandKit.name} (${state.activeBrandKit.primaryHex}/${state.activeBrandKit.accentHex}) | Mode: ${targetProject.directorMode.label} | Voice: ${targetProject.voiceId}]"
-
-        activeAgentJob = viewModelScope.launch {
-            var fallbackTriggered = false
-            try {
-                _uiState.update {
-                    it.copy(
-                        agentPhase = AgentPhase.THINKING,
-                        agentStatusMessage = "Running Director Agent..."
-                    )
-                }
-
-                val aiConfigResolved = resolveAgentAiConfig(state.aiConfig, state.engineSettings)
-                val gh = state.engineSettings.toGitHubConfig()
-
-                val finalProject = orchestrator.runAutonomousPipeline(
-                    initialProject = targetProject,
-                    userPrompt = trimmed,
-                    aiConfig = aiConfigResolved,
-                    gitHubConfig = gh,
-                    directorContextNote = directorContextNote,
-                    cloudBundleSyncProvider = { liveProj, jobId, preserveCustomTsx ->
-                        buildCloudSyncBundleResult(
-                            project = liveProj,
-                            gh = gh,
-                            jobId = jobId,
-                            topic = liveProj.lastPrompt.ifBlank { trimmed },
-                            preserveCustomTsx = preserveCustomTsx
-                        ).getOrNull()
-                    },
-                    callbacks = AgentRunCallbacks(
-                        onProjectUpdated = { proj -> saveAndUpdateProject(proj) },
-                        onPhaseChanged = { phase, status ->
-                            _uiState.update { it.copy(agentPhase = phase, agentStatusMessage = status) }
-                        },
-                        onNetworkFallbackToCloud = { fallbackPrompt ->
-                            fallbackTriggered = true
-                            _uiState.update {
-                                it.copy(
-                                    isDispatchingRender = true,
-                                    activeTab = ForgeTab.MONITOR,
-                                    snackbarMessage = "Local Gemini network/DNS failed — dispatched \"${fallbackPrompt.take(48)}\" directly to Cloud Engine!"
-                                )
-                            }
-                        }
-                    )
-                )
-                saveAndUpdateProject(finalProject)
-                if (fallbackTriggered) {
-                    val latestPhase = _uiState.value.agentPhase
-                    _uiState.update {
-                        it.copy(
-                            snackbarMessage = if (latestPhase == AgentPhase.COMPLETED) {
-                                "5-Stage Cloud Pipeline complete! Video ready in Studio."
-                            } else {
-                                "Cloud fallback failed: ${it.agentStatusMessage.take(100)}"
-                            }
-                        )
-                    }
-                }
-                if (gh.isConfigured()) {
-                    refreshRemoteRuns()
-                }
-            } finally {
-                _uiState.update { it.copy(isDispatchingRender = false) }
-            }
-        }
-    }
-
-    fun triggerCloudRender(topicInput: String = "", preserveWorkspace: Boolean = false) {
-        val state = _uiState.value
-        if (state.isDispatchingRender || activeAgentJob?.isActive == true) {
-            showMessage("Wait for the current run to finish before launching Cloud Engine.")
-            return
-        }
-        val gh = state.engineSettings.toGitHubConfig()
-        if (!gh.isConfigured()) {
-            showMessage("Add your GitHub Token & Username in Settings first.")
-            selectTab(ForgeTab.ENGINE)
-            return
-        }
-
-        val explicitInput = topicInput.trim()
-        val proj = prepareProjectForNewPrompt(prompt = explicitInput, preserveWorkspace = preserveWorkspace)
-        val topic = explicitInput
-            .ifBlank { proj.lastPrompt.trim() }
-            .ifBlank { proj.messages.lastOrNull { it.role == MessageRole.USER }?.content?.trim().orEmpty() }
-            .ifBlank { proj.storyboard?.title ?: proj.name }
-
-        val updatedMessages = if (explicitInput.isNotBlank() &&
-            proj.messages.lastOrNull { it.role == MessageRole.USER }?.content?.trim() != explicitInput
-        ) {
-            proj.messages + AgentMessage(role = MessageRole.USER, content = explicitInput)
-        } else {
-            proj.messages
-        }
-        val updatedProj = proj.copy(
-            lastPrompt = topic,
-            messages = updatedMessages,
-            activeVideoPath = if (explicitInput.isNotBlank() && !preserveWorkspace) null else proj.activeVideoPath
-        )
-        saveAndUpdateProject(updatedProj)
-
-        val jobId = "fg_${System.currentTimeMillis().toString().takeLast(7)}_${UUID.randomUUID().toString().take(4)}"
-
-        activeAgentJob = viewModelScope.launch {
-            try {
-                _uiState.update {
-                    it.copy(
-                        isDispatchingRender = true,
-                        activeTab = ForgeTab.MONITOR,
-                        agentPhase = AgentPhase.RENDERING_CLOUD,
-                        agentStatusMessage = "Syncing skills, Brand Kit & staging media to ${gh.repoSlug()}..."
-                    )
-                }
-
-                val bundleResult = buildCloudSyncBundleResult(
-                    project = updatedProj,
-                    gh = gh,
-                    jobId = jobId,
-                    topic = topic,
-                    preserveCustomTsx = preserveWorkspace
-                )
-
-                if (bundleResult.isFailure) {
-                    val errMsg = "Failed packaging cloud bundle: ${bundleResult.exceptionOrNull()?.message}"
-                    _uiState.update {
-                        it.copy(
-                            agentPhase = AgentPhase.ERROR,
-                            agentStatusMessage = errMsg,
-                            snackbarMessage = errMsg
-                        )
-                    }
-                    return@launch
-                }
-
-                val (textFiles, base64Files) = bundleResult.getOrThrow()
-                val result = orchestrator.dispatchDirectorCloudBundle(
-                    project = updatedProj,
-                    gitHubConfig = gh,
-                    textFiles = textFiles,
-                    base64Files = base64Files,
-                    jobId = jobId,
-                    topic = topic,
-                    onProjectUpdated = { updated -> saveAndUpdateProject(updated) },
-                    onStatus = { status ->
-                        _uiState.update {
-                            it.copy(
-                                agentPhase = AgentPhase.RENDERING_CLOUD,
-                                agentStatusMessage = status
-                            )
-                        }
-                    }
-                )
-
-                result.exceptionOrNull()?.let { err ->
-                    if (err is CancellationException) throw err
-                }
-
-                _uiState.update {
-                    if (result.isSuccess) {
-                        it.copy(
-                            agentPhase = AgentPhase.COMPLETED,
-                            agentStatusMessage = "5-Stage Cloud Pipeline complete! forge_final.mp4 loaded.",
-                            snackbarMessage = "5-Stage Cloud Pipeline complete! forge_final.mp4 loaded."
-                        )
-                    } else {
-                        val errMsg = result.exceptionOrNull()?.message?.take(100) ?: "Unknown cloud error"
-                        it.copy(
-                            agentPhase = AgentPhase.ERROR,
-                            agentStatusMessage = "Cloud Pipeline failed: $errMsg",
-                            snackbarMessage = "Cloud Pipeline failed: $errMsg"
-                        )
-                    }
-                }
-                refreshRemoteRuns()
-            } finally {
-                _uiState.update { it.copy(isDispatchingRender = false) }
-            }
-        }
-    }
-
-    fun launchFullCloudPipeline(topicInput: String, preserveWorkspace: Boolean = false) {
-        triggerCloudRender(topicInput = topicInput, preserveWorkspace = preserveWorkspace)
-    }
-
-    private fun buildCloudSyncBundleResult(
-        project: ForgeProject,
-        gh: GitHubConfig,
-        jobId: String,
-        topic: String,
-        preserveCustomTsx: Boolean,
-        workspaceFiles: List<WorkspaceFile> = project.files
-    ): Result<Pair<Map<String, String>, Map<String, String>>> {
-        val state = _uiState.value
-        return runCatching {
-            CloudEngineTemplates.buildFullCloudSyncBundle(
-                context = getApplication(),
-                workspaceDir = gh.workspaceDir,
-                enabledSkills = state.skills,
-                brandKit = state.activeBrandKit,
-                jobId = jobId,
-                directorMode = project.directorMode,
-                topic = topic,
-                title = project.name,
-                aspectRatioLabel = project.aspectRatio.label,
-                width = project.aspectRatio.width,
-                height = project.aspectRatio.height,
-                fps = project.fps,
-                durationSec = project.durationSec,
-                voiceId = project.voiceId,
-                ffmpegPipeline = project.ffmpegPipeline,
-                workspaceFiles = workspaceFiles,
-                preserveCustomTsx = preserveCustomTsx
-            )
-        }
-    }
-
-    private fun resolveAgentAiConfig(aiConfig: AiConfig, engineSettings: CloudEngineSettings): AiConfig {
-        val engineGeminiKey = engineSettings.geminiApiKey.trim()
-        if (!aiConfig.hasExplicitProviderChoice &&
-            aiConfig.provider == LlmProvider.DEMO &&
-            aiConfig.geminiApiKey.isBlank() &&
-            engineGeminiKey.isNotBlank()
-        ) {
-            return aiConfig.copy(
-                provider = LlmProvider.GEMINI,
-                model = LlmProvider.GEMINI.defaultModel,
-                geminiApiKey = engineGeminiKey
-            )
-        }
-        return when (aiConfig.provider) {
-            LlmProvider.GEMINI -> aiConfig.copy(
-                model = GeminiLlmClient.normalizeModelId(aiConfig.model),
-                geminiApiKey = aiConfig.geminiApiKey.ifBlank { engineGeminiKey }
-            )
-            else -> aiConfig
-        }
-    }
-
-    fun cancelAgentRun() {
-        activeAgentJob?.cancel()
-        activeAgentJob = null
-        orchestrator.resolvePendingApproval(false)
-        _uiState.update {
-            it.copy(
-                agentPhase = AgentPhase.IDLE,
-                agentStatusMessage = "Cancelled by user",
-                isDispatchingRender = false
-            )
-        }
-    }
-
-    fun resolvePendingApproval(approved: Boolean) {
-        orchestrator.resolvePendingApproval(approved)
-    }
-
-    // -----------------------------------------------------------------------
-    // Code & FFmpeg Visual Editor
+    // Workspace Code & FFmpeg Editor (Artifacts Sheet -> Workspace)
     // -----------------------------------------------------------------------
     fun selectCodeFile(path: String) {
         _uiState.update { it.copy(selectedCodeFilePath = path) }
@@ -874,7 +1609,6 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
         val updatedFile = WorkspaceFile(path = path, content = newContent, lastDiff = diff)
         val nextFiles = curr.files.filterNot { it.path == path } + updatedFile
         var nextProj = curr.copy(files = nextFiles.sortedBy { it.path })
-
         if (path == "ffmpeg/pipeline.json") {
             runCatching { prettyJson.decodeFromString<FfmpegPipelineSpec>(newContent) }
                 .onSuccess { nextProj = nextProj.copy(ffmpegPipeline = it) }
@@ -891,7 +1625,7 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         val starter = if (clean.endsWith(".tsx")) {
-            "import React from 'react';\nimport { AbsoluteFill } from 'remotion';\n\nexport const SceneComponent: React.FC = () => {\n  return <AbsoluteFill style={{ backgroundColor: '#090B12' }} />;\n};\n"
+            "import React from 'react';\nimport { AbsoluteFill } from 'remotion';\n\nexport const SceneComponent: React.FC = () => {\n  return <AbsoluteFill style={{ backgroundColor: '#141413' }} />;\n};\n"
         } else {
             "// $clean\n"
         }
@@ -914,13 +1648,13 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update {
             it.copy(
                 validationReport = report,
-                snackbarMessage = if (report.passed) "Static check passed!" else "Static check found errors"
+                snackbarMessage = if (report.passed) "Static check passed" else "Static check found errors"
             )
         }
     }
 
     // -----------------------------------------------------------------------
-    // Engine Settings, DataStore & GitHub Bootstrap / Sync
+    // Settings, DataStore & Engine Sync
     // -----------------------------------------------------------------------
     fun saveEngineSettings(settings: CloudEngineSettings, showSavedSnackbar: Boolean = true) {
         _uiState.update { it.copy(engineSettings = settings) }
@@ -928,9 +1662,7 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
             settingsStore.saveEngineSettings(settings)
             maybeSyncEngineGeminiToAiConfig(settings)
             if (showSavedSnackbar) {
-                _uiState.update {
-                    it.copy(snackbarMessage = "Settings saved")
-                }
+                _uiState.update { it.copy(snackbarMessage = "Settings saved") }
             }
         }
     }
@@ -975,55 +1707,26 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun verifyGitHubRepo() {
-        if (_uiState.value.isVerifyingRepo) return
-        val gh = _uiState.value.engineSettings.toGitHubConfig()
-        if (!gh.isConfigured()) {
-            showMessage("Enter GitHub Token, Username, and Repository first.")
-            return
-        }
-        viewModelScope.launch {
-            _uiState.update { it.copy(isVerifyingRepo = true) }
-            verifyGitHubConfig(gh)
-        }
-    }
-
     private suspend fun verifyGitHubConfig(gh: GitHubConfig, showSnackbar: Boolean = true) {
         val res = gitHubClient.verifyRepository(gh)
         _uiState.update { state ->
             if (res.isSuccess) {
                 val info = res.getOrThrow()
-                if (!info.repoExists) {
-                    state.copy(
-                        isVerifyingRepo = false,
-                        repoVerification = info,
-                        remoteRuns = emptyList(),
-                        snackbarMessage = if (showSnackbar) {
-                            "Token verified! Tap Bootstrap / Sync Engine to create the repo"
-                        } else {
-                            state.snackbarMessage
-                        }
-                    )
-                } else {
-                    state.copy(
-                        isVerifyingRepo = false,
-                        repoVerification = info,
-                        snackbarMessage = if (showSnackbar) {
-                            "Connected to ${info.repoFullName} (${info.defaultBranch})"
-                        } else {
-                            state.snackbarMessage
-                        }
-                    )
-                }
-            } else {
                 state.copy(
                     isVerifyingRepo = false,
-                    repoVerification = null,
+                    repoVerification = info,
                     snackbarMessage = if (showSnackbar) {
-                        "Verify failed: ${res.exceptionOrNull()?.message?.take(120)}"
+                        if (info.repoExists) "Connected to ${info.repoFullName}" else "Token verified"
                     } else {
                         state.snackbarMessage
                     }
+                )
+            } else {
+                val err = HumanErrorFormatter.format(res.exceptionOrNull())
+                state.copy(
+                    isVerifyingRepo = false,
+                    repoVerification = null,
+                    snackbarMessage = if (showSnackbar) err.message else state.snackbarMessage
                 )
             }
         }
@@ -1052,52 +1755,34 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private suspend fun maybeSyncEngineGeminiToAiConfig(settings: CloudEngineSettings) {
-        val currentAi = _uiState.value.aiConfig
-        val key = settings.geminiApiKey.trim()
-        if (!currentAi.hasExplicitProviderChoice &&
-            currentAi.provider == LlmProvider.DEMO &&
-            currentAi.geminiApiKey.isBlank() &&
-            key.isNotBlank()
-        ) {
-            val upgraded = currentAi.copy(
-                provider = LlmProvider.GEMINI,
-                model = LlmProvider.GEMINI.defaultModel,
-                geminiApiKey = key
-            )
-            settingsStore.saveAiConfig(upgraded)
-            _uiState.update { it.copy(aiConfig = upgraded) }
-        }
-    }
-
-    fun bootstrapAndSyncForgeEngine() {
-        if (_uiState.value.isBootstrappingRepo) return
-        val gh = _uiState.value.engineSettings.toGitHubConfig()
-        if (!gh.isConfigured()) {
-            showMessage("Enter GitHub Token, Username, and Repository first.")
-            return
-        }
-        viewModelScope.launch {
-            _uiState.update { it.copy(isBootstrappingRepo = true) }
-            bootstrapAndSyncConfig(gh)
-        }
-    }
-
     private suspend fun bootstrapAndSyncConfig(gh: GitHubConfig) {
         val state = _uiState.value
-        val bundleRes = buildCloudSyncBundleResult(
-            project = state.activeProject,
-            gh = gh,
-            jobId = "sync",
-            topic = state.activeProject.lastPrompt.ifBlank { state.activeProject.name },
-            preserveCustomTsx = false,
-            workspaceFiles = emptyList()
-        )
+        val bundleRes = runCatching {
+            CloudEngineTemplates.buildFullCloudSyncBundle(
+                context = getApplication(),
+                workspaceDir = gh.workspaceDir,
+                enabledSkills = state.skills,
+                brandKit = state.activeBrandKit,
+                jobId = "sync",
+                directorMode = state.activeProject.directorMode,
+                topic = state.activeProject.lastPrompt.ifBlank { state.activeProject.name },
+                title = state.activeProject.name,
+                aspectRatioLabel = state.activeProject.aspectRatio.label,
+                width = state.activeProject.aspectRatio.width,
+                height = state.activeProject.aspectRatio.height,
+                fps = state.activeProject.fps,
+                durationSec = state.activeProject.durationSec,
+                voiceId = state.activeProject.voiceId,
+                ffmpegPipeline = state.activeProject.ffmpegPipeline,
+                workspaceFiles = emptyList(),
+                preserveCustomTsx = false
+            )
+        }
         if (bundleRes.isFailure) {
             _uiState.update {
                 it.copy(
                     isBootstrappingRepo = false,
-                    snackbarMessage = "Template error: ${bundleRes.exceptionOrNull()?.message}"
+                    snackbarMessage = HumanErrorFormatter.format(bundleRes.exceptionOrNull()).message
                 )
             }
             return
@@ -1108,12 +1793,11 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update {
                 it.copy(
                     isBootstrappingRepo = false,
-                    snackbarMessage = "Bootstrap failed: ${ensureRes.exceptionOrNull()?.message?.take(120)}"
+                    snackbarMessage = HumanErrorFormatter.format(ensureRes.exceptionOrNull()).message
                 )
             }
             return
         }
-        val repoCreated = ensureRes.getOrDefault(false)
 
         val (textFiles, base64Files) = bundleRes.getOrThrow()
         val commitRes = gitHubClient.commitCloudBundleAtomically(
@@ -1123,18 +1807,13 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
             attachments = emptyList(),
             commitMessage = "chore(forge): sync skills, forge_agent.py & cloud render workflow"
         )
-        val armedCount = state.skills.count { s -> s.enabled }
         _uiState.update {
             it.copy(
                 isBootstrappingRepo = false,
                 snackbarMessage = if (commitRes.isSuccess) {
-                    if (repoCreated) {
-                        "Created ${gh.repoSlug()} & synced $armedCount skills + engine!"
-                    } else {
-                        "Synced $armedCount skills + forge_agent.py + workflow to ${gh.repoSlug()}!"
-                    }
+                    "Synced engine & skills to ${gh.repoSlug()}"
                 } else {
-                    "Sync failed: ${commitRes.exceptionOrNull()?.message?.take(120)}"
+                    HumanErrorFormatter.format(commitRes.exceptionOrNull()).message
                 }
             )
         }
@@ -1158,7 +1837,7 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
         val gh = state.engineSettings.toGitHubConfig()
         if (!gh.isConfigured()) return
         viewModelScope.launch {
-            showMessage("Downloading forge_final.mp4 & QA frames from run #$runId...")
+            showMessage("Downloading render artifact #$runId...")
             val existingJob = state.activeProject.renderJobs.firstOrNull { it.runId == runId }
             val jobId = existingJob?.jobId ?: "manual_$runId"
             val dir = projectStore.getRenderDirectory(jobId)
@@ -1169,16 +1848,16 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
                     runCatching { prettyJson.decodeFromString<RenderReport>(raw) }.getOrNull()
                 }
                 val qaReport = extracted.qaReportJson?.let { raw ->
-                    runCatching { prettyJson.decodeFromString<com.forge.studio.domain.model.QaReport>(raw) }.getOrNull()
+                    runCatching { prettyJson.decodeFromString<QaReport>(raw) }.getOrNull()
                 }
                 val newJob = (existingJob ?: CloudRenderJob(
                     jobId = jobId,
                     projectId = state.activeProject.id,
                     runId = runId,
                     status = CloudRunStatus.COMPLETED_SUCCESS,
-                    currentStage = com.forge.studio.domain.model.PipelineStage.DONE
+                    currentStage = PipelineStage.DONE
                 )).copy(
-                    currentStage = com.forge.studio.domain.model.PipelineStage.DONE,
+                    currentStage = PipelineStage.DONE,
                     localVideoPath = extracted.videoPath,
                     localFramePaths = extracted.framePaths,
                     qaReport = qaReport,
@@ -1188,11 +1867,15 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
                 val curr = state.activeProject
                 val nextJobs = listOf(newJob) + curr.renderJobs.filterNot { it.jobId == newJob.jobId }
                 saveAndUpdateProject(
-                    curr.copy(renderJobs = nextJobs, activeVideoPath = extracted.videoPath ?: curr.activeVideoPath)
+                    curr.copy(
+                        renderJobs = nextJobs,
+                        activeVideoPath = extracted.videoPath ?: curr.activeVideoPath,
+                        missionStatus = MissionStatus.DONE
+                    )
                 )
-                showMessage("Artifact downloaded & ready in Studio!")
+                showMessage("Artifact downloaded")
             } else {
-                showMessage("Download failed: ${res.exceptionOrNull()?.message?.take(100)}")
+                showMessage(HumanErrorFormatter.format(res.exceptionOrNull()).message)
             }
         }
     }
@@ -1205,7 +1888,7 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
             val res = gitHubClient.getRunPrimaryJobLogs(gh, runId)
             _uiState.update {
                 it.copy(
-                    activeLogContent = res.getOrElse { err -> "Failed fetching logs: ${err.message}" }
+                    activeLogContent = res.getOrElse { err -> HumanErrorFormatter.format(err).message }
                         .takeLast(14_000)
                 )
             }
@@ -1214,17 +1897,6 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
 
     fun closeLogViewer() {
         _uiState.update { it.copy(activeLogTitle = null, activeLogContent = null) }
-    }
-
-    fun cancelRemoteRun(runId: Long) {
-        val gh = _uiState.value.engineSettings.toGitHubConfig()
-        if (!gh.isConfigured()) return
-        viewModelScope.launch {
-            gitHubClient.cancelWorkflowRun(gh, runId).onSuccess {
-                showMessage("Requested cancellation for run #$runId")
-                refreshRemoteRuns()
-            }.onFailure { err -> showMessage("Cancel failed: ${err.message}") }
-        }
     }
 
     fun exportActiveVideoToGallery() {
@@ -1236,7 +1908,7 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             val res = MediaExporter.saveVideoToGallery(getApplication(), path, proj.name)
-            showMessage(res.getOrElse { "Export failed: ${it.message}" })
+            showMessage(res.getOrElse { HumanErrorFormatter.format(it).message })
         }
     }
 
@@ -1246,14 +1918,104 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
         return MediaExporter.createShareIntent(getApplication(), path)
     }
 
-    fun clearConversationHistory() {
-        val curr = _uiState.value.activeProject
-        val resetMsg = AgentMessage(
-            id = UUID.randomUUID().toString().take(8),
-            role = MessageRole.SYSTEM_EVENT,
-            content = "Agent conversation cleared. Armed skills & workspace preserved."
+    // -----------------------------------------------------------------------
+    // Internal Helpers
+    // -----------------------------------------------------------------------
+    private fun resolveGeminiApiKey(): String {
+        val state = _uiState.value
+        return state.engineSettings.geminiApiKey.trim()
+            .ifBlank { state.aiConfig.geminiApiKey.trim() }
+    }
+
+    private fun resolveAgentAiConfig(aiConfig: AiConfig, engineSettings: CloudEngineSettings): AiConfig {
+        val engineGeminiKey = engineSettings.geminiApiKey.trim()
+        return if (aiConfig.provider == LlmProvider.GEMINI || !aiConfig.hasExplicitProviderChoice) {
+            aiConfig.copy(
+                provider = LlmProvider.GEMINI,
+                model = GeminiLlmClient.normalizeModelId(aiConfig.model),
+                geminiApiKey = aiConfig.geminiApiKey.ifBlank { engineGeminiKey }
+            )
+        } else {
+            aiConfig
+        }
+    }
+
+    private suspend fun maybeSyncEngineGeminiToAiConfig(settings: CloudEngineSettings) {
+        val currentAi = _uiState.value.aiConfig
+        val key = settings.geminiApiKey.trim()
+        if (key.isNotBlank() && currentAi.geminiApiKey != key) {
+            val upgraded = currentAi.copy(
+                provider = LlmProvider.GEMINI,
+                model = GeminiLlmClient.normalizeModelId(currentAi.model),
+                geminiApiKey = key
+            )
+            settingsStore.saveAiConfig(upgraded)
+            _uiState.update { it.copy(aiConfig = upgraded) }
+        }
+    }
+
+    private fun ensureMissionInitialized(project: ForgeProject, prompt: String): ForgeProject {
+        val clean = prompt.trim()
+        var updated = project
+        if (ProjectLifecycle.shouldAutoRenameStarter(updated) && clean.isNotBlank()) {
+            updated = updated.copy(name = ProjectLifecycle.deriveProjectTitleFromPrompt(clean))
+        }
+        if (clean.isNotBlank()) {
+            updated = updated.copy(lastPrompt = clean)
+        }
+        return updated
+    }
+
+    private fun appendMessage(project: ForgeProject, msg: AgentMessage): ForgeProject =
+        project.copy(messages = project.messages + msg)
+
+    private fun appendErrorCard(project: ForgeProject, err: FormattedUserError): ForgeProject =
+        appendMessage(
+            project,
+            AgentMessage(
+                role = MessageRole.ASSISTANT,
+                kind = MessageKind.ERROR_CARD,
+                content = err.message,
+                errorTitle = err.title,
+                errorSuggestion = err.suggestion
+            )
         )
-        saveAndUpdateProject(curr.copy(messages = listOf(resetMsg)))
+
+    private fun appendMissingGeminiKeyError(project: ForgeProject) {
+        val err = HumanErrorFormatter.formatRawMessage("Gemini API key is missing.")
+        saveAndUpdateProject(appendErrorCard(project, err))
+    }
+
+    private fun syncPlanToStoryboard(plan: DirectorPlanArtifact, project: ForgeProject): StoryboardPlan {
+        val fps = project.fps.coerceAtLeast(24)
+        var cursorFrame = 0
+        val scenes = plan.beats.mapIndexed { idx, beat ->
+            val durFrames = (beat.durationSec * fps).toInt().coerceAtLeast(24)
+            val start = cursorFrame
+            val end = start + durFrames
+            cursorFrame = end
+            StoryboardScene(
+                title = beat.title.ifBlank { "Beat ${idx + 1}" },
+                headline = beat.narrationOrDialogue,
+                subheadline = "${beat.shotFraming} · ${beat.cameraMotion}",
+                startFrame = start,
+                endFrame = end,
+                transition = beat.cameraMotion,
+                accentHex = "#D97757",
+                backgroundHex = "#141413",
+                visualNotes = beat.visualPrompt
+            )
+        }
+        return StoryboardPlan(
+            title = plan.title,
+            compositionId = project.compositionId,
+            fps = fps,
+            width = project.aspectRatio.width,
+            height = project.aspectRatio.height,
+            totalFrames = cursorFrame.coerceAtLeast(fps * 10),
+            scenes = scenes,
+            audioMood = plan.audioDirection.ifBlank { "Warm editorial atmosphere" }
+        )
     }
 
     private fun saveAndUpdateProject(updated: ForgeProject) {

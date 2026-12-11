@@ -5,10 +5,13 @@ import com.forge.studio.domain.model.AgentMessage
 import com.forge.studio.domain.model.AgentSkillPack
 import com.forge.studio.domain.model.BrandKit
 import com.forge.studio.domain.model.DirectorMode
+import com.forge.studio.domain.model.DirectorPlanArtifact
+import com.forge.studio.domain.model.ExecutionMode
 import com.forge.studio.domain.model.FfmpegPipelineSpec
 import com.forge.studio.domain.model.ForgeProject
-import com.forge.studio.domain.model.MessageRole
+import com.forge.studio.domain.model.LearnedRule
 import com.forge.studio.domain.model.RenderMode
+import com.forge.studio.domain.model.ResearchBriefArtifact
 import com.forge.studio.domain.model.StarterTemplate
 import com.forge.studio.domain.model.StoryboardPlan
 import com.forge.studio.domain.model.StoryboardScene
@@ -129,13 +132,87 @@ object CloudEngineTemplates {
             files = files,
             storyboard = storyboard,
             ffmpegPipeline = pipeline,
-            messages = listOf(
-                AgentMessage(
-                    role = MessageRole.SYSTEM_EVENT,
-                    content = "Forge Director workspace armed (${aspectRatio.width}x${aspectRatio.height} @ ${fps}fps). Active SKILL.md packs and Brand Kit will govern planning, voiceover, Remotion TSX, and Visual QA."
-                )
-            )
+            messages = emptyList()
         )
+    }
+
+    /**
+     * Lightweight mission-scoped dispatch bundle committed before workflow_dispatch.
+     * Preserves any custom forge-render.yml / forge_agent.py already living on HackerNext/forge-render-engine.
+     */
+    fun buildMissionDispatchBundle(
+        workspaceDir: String,
+        enabledSkills: List<AgentSkillPack>,
+        brandKit: BrandKit,
+        learnedRules: List<LearnedRule>,
+        jobId: String,
+        project: ForgeProject,
+        topic: String,
+        planArtifact: DirectorPlanArtifact?,
+        researchBrief: ResearchBriefArtifact?,
+        executionMode: ExecutionMode
+    ): Pair<Map<String, String>, Map<String, String>> {
+        val dir = workspaceDir.trim('/').ifBlank { "work" }
+        val textFiles = linkedMapOf<String, String>()
+        val base64Files = linkedMapOf<String, String>()
+
+        val activeRules = learnedRules.filter { it.enabled }
+        val activeSkillSlugs = enabledSkills.filter { it.enabled }.map { it.slug }
+        val planSummary = planArtifact?.toCompactSummary(activeRules).orEmpty()
+
+        val jobSpecJson = prettyJson.encodeToString(
+            buildJsonObject {
+                put("job_id", jobId)
+                put("mode", project.directorMode.cliMode)
+                put("stack_mode", project.renderStack.cliValue)
+                put("execution_mode", executionMode.cliValue)
+                put("reference_url", project.referenceUrl.trim())
+                put("model_id", project.selectedGeminiModelId)
+                put("prompt", topic)
+                put("topic", topic)
+                put("title", project.name)
+                put("aspectRatio", project.aspectRatio.label)
+                put("width", project.aspectRatio.width)
+                put("height", project.aspectRatio.height)
+                put("fps", project.fps)
+                put("durationSec", project.durationSec)
+                put("duration_sec", project.durationSec)
+                put("voice", project.voiceId)
+                put("plan_summary", planSummary)
+                putJsonArray("activeSkills") {
+                    activeSkillSlugs.forEach { add(it) }
+                }
+                putJsonArray("learnedRules") {
+                    activeRules.forEach { add(it.ruleText) }
+                }
+            }
+        )
+        textFiles["$dir/job_spec.json"] = jobSpecJson
+        textFiles["$dir/brand_kit.json"] = prettyJson.encodeToString(brandKit)
+        textFiles["$dir/learned_rules.json"] = prettyJson.encodeToString(activeRules)
+        if (planArtifact != null) {
+            textFiles["$dir/locked_plan.json"] = prettyJson.encodeToString(planArtifact)
+        }
+        if (researchBrief != null) {
+            textFiles["$dir/research_brief.json"] = prettyJson.encodeToString(researchBrief)
+        }
+
+        enabledSkills.filter { it.enabled }.forEach { skill ->
+            val roots = listOf(".agents/skills/${skill.slug}", ".claude/skills/${skill.slug}")
+            skill.files.forEach { entry ->
+                val rel = entry.relativePath.trimStart('/')
+                roots.forEach { root ->
+                    val repoPath = "$root/$rel"
+                    if (entry.isBinaryBase64) {
+                        base64Files[repoPath] = entry.content
+                    } else {
+                        textFiles[repoPath] = entry.content
+                    }
+                }
+            }
+        }
+
+        return textFiles to base64Files
     }
 
     fun defaultWorkspaceFiles(

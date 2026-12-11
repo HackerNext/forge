@@ -1,10 +1,15 @@
 package com.forge.studio.domain.engine
 
 import com.forge.studio.data.templates.CloudEngineTemplates
+import com.forge.studio.domain.model.AgentMessage
 import com.forge.studio.domain.model.AgentPhase
 import com.forge.studio.domain.model.CloudRunStatus
 import com.forge.studio.domain.model.ForgeProject
+import com.forge.studio.domain.model.MessageRole
+import com.forge.studio.domain.model.MissionStatus
+import com.forge.studio.domain.model.RenderStack
 import java.io.File
+import java.util.UUID
 
 data class ProjectFileItem(
     val name: String,
@@ -26,7 +31,7 @@ data class DeleteProjectOutcome(
 
 object ProjectLifecycle {
 
-    private val STARTER_NAMES = setOf("Forge Launch Reel", "Untitled Video", "New Reel")
+    private val STARTER_NAMES = setOf("Forge Launch Reel", "Untitled Video", "New Reel", "New Mission")
 
     fun isReelCompletedOrFailed(project: ForgeProject, agentPhase: AgentPhase): Boolean {
         if (agentPhase == AgentPhase.COMPLETED || agentPhase == AgentPhase.ERROR) return true
@@ -48,11 +53,32 @@ object ProjectLifecycle {
                         ?.lineSequence()
                         ?.firstOrNull { it.isNotBlank() }
                         ?.take(90)
-                        ?: "Previous reel failed"
+                        ?: "Previous render failed"
                     )
             latestJob?.status == CloudRunStatus.CANCELLED ->
-                AgentPhase.ERROR to "Previous reel cancelled"
+                AgentPhase.ERROR to "Render cancelled"
             else -> AgentPhase.IDLE to "Ready"
+        }
+    }
+
+    fun deriveMissionStatus(
+        project: ForgeProject,
+        isActiveMission: Boolean,
+        agentPhase: AgentPhase,
+        isResearching: Boolean = false
+    ): MissionStatus {
+        val latestJob = project.renderJobs.firstOrNull()
+        return when {
+            isActiveMission && isResearching -> MissionStatus.RESEARCHING
+            isActiveMission && agentPhase == AgentPhase.RENDERING_CLOUD -> MissionStatus.RENDERING
+            isActiveMission && project.grillSession != null && !project.grillSession.isAligned -> MissionStatus.GRILLING
+            latestJob?.status == CloudRunStatus.IN_PROGRESS || latestJob?.status == CloudRunStatus.QUEUED -> MissionStatus.RENDERING
+            !project.activeVideoPath.isNullOrBlank() || latestJob?.status == CloudRunStatus.COMPLETED_SUCCESS -> MissionStatus.DONE
+            latestJob?.status == CloudRunStatus.COMPLETED_FAILURE || latestJob?.status == CloudRunStatus.CANCELLED -> MissionStatus.FAILED
+            isActiveMission && agentPhase == AgentPhase.ERROR -> MissionStatus.FAILED
+            project.planArtifact != null && !project.planArtifact.isLocked -> MissionStatus.NEEDS_REVIEW
+            project.grillSession != null && !project.grillSession.isAligned -> MissionStatus.GRILLING
+            else -> project.missionStatus
         }
     }
 
@@ -65,9 +91,10 @@ object ProjectLifecycle {
 
     fun deriveProjectTitleFromPrompt(prompt: String): String {
         val cleaned = prompt
+            .replace(Regex("^/(?:grill-me|research|plan|btw|learn|fork|fast|goal)\\b", RegexOption.IGNORE_CASE), "")
             .replace(Regex("\\s+"), " ")
             .trim()
-        if (cleaned.isBlank()) return "New Reel"
+        if (cleaned.isBlank()) return "New Mission"
 
         val words = cleaned.split(" ")
         val builder = StringBuilder()
@@ -96,7 +123,59 @@ object ProjectLifecycle {
             voiceId = source.voiceId,
             codec = source.codec,
             crf = source.crf,
-            executionMode = source.executionMode
+            executionMode = source.executionMode,
+            renderStack = source.renderStack,
+            selectedGeminiModelId = source.selectedGeminiModelId
+        )
+    }
+
+    fun forkMission(
+        source: ForgeProject,
+        targetStack: RenderStack? = null,
+        newTitle: String? = null
+    ): ForgeProject {
+        val chosenStack = targetStack ?: source.renderStack
+        val baseTitle = source.name.removeSuffix(" (Fork)").trim()
+        val resolvedTitle = newTitle?.trim()?.takeIf { it.isNotBlank() }
+            ?: if (targetStack != null && targetStack != source.renderStack) {
+                "$baseTitle · ${targetStack.shortLabel}"
+            } else {
+                "$baseTitle (Fork)"
+            }
+
+        val clonedPlan = source.planArtifact?.copy(
+            id = UUID.randomUUID().toString().take(8),
+            selectedStack = chosenStack,
+            isLocked = false,
+            createdAtMs = System.currentTimeMillis()
+        )
+        val clonedResearch = source.researchBrief?.copy(
+            id = UUID.randomUUID().toString().take(8)
+        )
+        val forkEvent = AgentMessage(
+            role = MessageRole.SYSTEM_EVENT,
+            content = "Forked from \"${source.name}\" onto ${chosenStack.label}."
+        )
+        val nextStatus = when {
+            clonedPlan != null -> MissionStatus.NEEDS_REVIEW
+            source.grillSession != null && !source.grillSession.isAligned -> MissionStatus.GRILLING
+            else -> MissionStatus.IDLE
+        }
+
+        return source.copy(
+            id = UUID.randomUUID().toString().take(8),
+            name = resolvedTitle,
+            renderStack = chosenStack,
+            missionStatus = nextStatus,
+            researchBrief = clonedResearch,
+            planArtifact = clonedPlan,
+            grillSession = source.grillSession,
+            pendingPlanComments = source.pendingPlanComments,
+            forkedFromTitle = source.name,
+            messages = source.messages + forkEvent,
+            renderJobs = emptyList(),
+            activeVideoPath = null,
+            updatedAtMs = System.currentTimeMillis()
         )
     }
 

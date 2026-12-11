@@ -197,7 +197,7 @@ class VideoAgentOrchestrator(
                 val isCloudMutation = tc.name in CLOUD_TOOLS
 
                 if (isCloudMutation &&
-                    project.executionMode == ExecutionMode.REVIEW_BEFORE_RENDER &&
+                    project.executionMode == ExecutionMode.REVIEW &&
                     !cloudApprovalGrantedForRun
                 ) {
                     updatedRecords[idx] = updatedRecords[idx].copy(status = ToolCallStatus.AWAITING_APPROVAL)
@@ -298,27 +298,29 @@ class VideoAgentOrchestrator(
         base64Files: Map<String, String>,
         jobId: String,
         topic: String,
+        dispatchExtras: Map<String, String> = emptyMap(),
         onProjectUpdated: (ForgeProject) -> Unit,
         onStatus: (String) -> Unit
     ): Result<ForgeProject> = runCatching {
         require(gitHubConfig.isConfigured()) { "Connect GitHub in Settings first." }
         var current = project
 
-        onStatus("Syncing enabled SKILL.md packs, Brand Kit, forge_agent.py & staged assets...")
+        onStatus("Syncing mission bundle, Plan Artifact & active rules...")
         gitHubClient.commitCloudBundleAtomically(
             config = gitHubConfig,
             textFiles = textFiles,
             base64Files = base64Files,
             attachments = current.attachments,
-            commitMessage = "forge: launch autonomous pipeline ($jobId)"
+            commitMessage = "forge: dispatch mission ($jobId)"
         ).getOrThrow()
 
         val outcome = executeCloudRenderAndPoll(
             project = current,
-            compositionId = "Main",
+            compositionId = current.compositionId.ifBlank { "Main" },
             gitHubConfig = gitHubConfig,
             presetJobId = jobId,
             topic = topic,
+            dispatchExtras = dispatchExtras,
             onProjectUpdated = {
                 current = it
                 onProjectUpdated(it)
@@ -328,7 +330,7 @@ class VideoAgentOrchestrator(
         current = outcome.first
         val job = outcome.second
         if (job.status == CloudRunStatus.COMPLETED_FAILURE) {
-            error(job.diagnosticsMessage ?: "Cloud pipeline failed. Open logs in Monitor.")
+            error(job.diagnosticsMessage ?: "Cloud pipeline failed. Inspect run logs.")
         }
         current
     }
@@ -831,6 +833,7 @@ class VideoAgentOrchestrator(
         gitHubConfig: GitHubConfig,
         presetJobId: String? = null,
         topic: String = "",
+        dispatchExtras: Map<String, String> = emptyMap(),
         onProjectUpdated: (ForgeProject) -> Unit,
         onStatus: (String) -> Unit
     ): Pair<ForgeProject, CloudRenderJob> {
@@ -847,6 +850,7 @@ class VideoAgentOrchestrator(
             voiceId = project.voiceId,
             compositionId = compositionId,
             renderMode = project.renderMode,
+            renderStack = project.renderStack,
             codec = project.codec,
             crf = project.crf,
             fps = project.fps,
@@ -858,12 +862,16 @@ class VideoAgentOrchestrator(
 
         val resolvedPrompt = topic.trim()
             .ifBlank { project.lastPrompt.trim() }
-            .ifBlank { project.storyboard?.title ?: project.name }
-        val dispatchInputs = mapOf(
+            .ifBlank { project.planArtifact?.title ?: project.storyboard?.title ?: project.name }
+        val dispatchInputs = linkedMapOf(
             "job_id" to jobId,
             "workspace_dir" to gitHubConfig.workspaceDir.trim('/'),
             "composition_id" to compositionId,
             "render_mode" to project.renderMode.cliValue,
+            "stack_mode" to project.renderStack.cliValue,
+            "execution_mode" to project.executionMode.cliValue,
+            "reference_url" to project.referenceUrl.trim(),
+            "model_id" to project.selectedGeminiModelId,
             "codec" to project.codec.cliValue,
             "crf" to project.crf.toString(),
             "fps" to project.fps.toString(),
@@ -871,7 +879,9 @@ class VideoAgentOrchestrator(
             "height" to project.aspectRatio.height.toString(),
             "prompt" to resolvedPrompt,
             "duration_sec" to project.durationSec.toString()
-        )
+        ).apply {
+            putAll(dispatchExtras)
+        }
 
         val dispatchTimeMs = System.currentTimeMillis()
         onStatus("Dispatching ${gitHubConfig.workflowFile} (job $jobId)...")

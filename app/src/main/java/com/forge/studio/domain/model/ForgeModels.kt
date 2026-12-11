@@ -4,11 +4,56 @@ import kotlinx.serialization.Serializable
 import java.util.UUID
 
 @Serializable
+enum class ForgeThemeMode(val label: String) {
+    DARK("Dark"),
+    LIGHT("Light"),
+    SYSTEM("System")
+}
+
+@Serializable
 enum class LlmProvider(val displayName: String, val defaultModel: String) {
     DEMO("Autonomous Demo Engine (No Key)", "forge-autonomous-sim-v1"),
     ANTHROPIC("Anthropic Claude", "claude-sonnet-4-5-20250929"),
-    GEMINI("Google Gemini", "gemini-3.8-flash"),
+    GEMINI("Google Gemini", "gemini-4-hydrogen"),
     OPENAI("OpenAI / Compatible", "gpt-4o")
+}
+
+@Serializable
+enum class RenderStack(
+    val cliValue: String,
+    val label: String,
+    val shortLabel: String,
+    val description: String
+) {
+    AUTO("auto", "Auto Stack", "Auto", "Lets Forge pick the best engine for the story"),
+    COMIC_2D("2d_comic", "2D Comic", "2D Comic", "Zelva 2D cel-shaded comic keyframes + zoompan"),
+    THREEJS_3D("3d_threejs", "3D Three.js", "3D Three.js", "Procedural Three.js 3D camera choreography"),
+    HYPERFRAMES("hyperframes", "HyperFrames", "HyperFrames", "Motion graphics & typographic Remotion frames"),
+    AI_GPU("ai_gpu", "AI GPU", "AI GPU", "Cloud GPU diffusion video synthesis (Kaggle / FLUX)")
+}
+
+@Serializable
+enum class DirectorGeminiModel(val modelId: String, val shortLabel: String) {
+    HYDROGEN("gemini-4-hydrogen", "Hydrogen"),
+    FLASH_3_8("gemini-3.8-flash", "3.8 Flash");
+
+    companion object {
+        fun fromModelId(raw: String): DirectorGeminiModel = when {
+            raw.contains("3.8", ignoreCase = true) -> FLASH_3_8
+            else -> HYDROGEN
+        }
+    }
+}
+
+@Serializable
+enum class MissionStatus(val label: String) {
+    IDLE("Idle"),
+    RESEARCHING("Researching"),
+    GRILLING("Grilling"),
+    NEEDS_REVIEW("Needs review"),
+    RENDERING("Rendering"),
+    DONE("Done"),
+    FAILED("Failed")
 }
 
 @Serializable
@@ -53,21 +98,26 @@ enum class RenderMode(val cliValue: String, val label: String, val description: 
 @Serializable
 enum class DirectorMode(val label: String, val subtitle: String, val cliMode: String) {
     AUTONOMOUS(
-        "100% Autonomous Mode",
-        "Enter a topic or attach reference style — Forge scripts, voices, sources B-roll & edits",
+        "Autonomous",
+        "Research, craft narrative beats, voiceover, visuals & master in cloud",
         "autonomous"
     ),
     FOOTAGE_ASSETS(
-        "Footage & Assets Mode",
-        "Stage raw clips, screen recordings, logos or audio into public/staging/ for cutting & motion",
+        "From Footage",
+        "Stage raw clips, screen recordings, logos or audio into public/staging/",
         "footage"
     )
 }
 
 @Serializable
-enum class ExecutionMode(val label: String, val description: String) {
-    AUTONOMOUS("Autonomous", "Plans, writes code, validates, pushes & triggers cloud render automatically"),
-    REVIEW_BEFORE_RENDER("Review First", "Pauses before committing to GitHub & dispatching cloud render")
+enum class ExecutionMode(
+    val cliValue: String,
+    val label: String,
+    val description: String
+) {
+    FAST("fast", "Fast", "Dispatch straight to cloud render without plan review"),
+    REVIEW("review", "Review", "Research, grill & inspect Plan Artifact before cloud render"),
+    GOAL("goal", "Goal", "Autonomous end-to-end research, plan & cloud render")
 }
 
 @Serializable
@@ -122,11 +172,11 @@ data class AgentSkillPack(
 @Serializable
 data class BrandKit(
     val id: String = UUID.randomUUID().toString().take(8),
-    val name: String = "Forge Obsidian",
-    val primaryHex: String = "#FF6B4A",
-    val accentHex: String = "#38BDF8",
-    val backgroundHex: String = "#090B12",
-    val fontFamily: String = "Inter",
+    val name: String = "Warm Editorial",
+    val primaryHex: String = "#D97757",
+    val accentHex: String = "#9C9A92",
+    val backgroundHex: String = "#141413",
+    val fontFamily: String = "Georgia",
     val watermarkLabel: String = "FORGE STUDIO",
     val watermarkLogoName: String? = null,
     val watermarkLogoBase64: String? = null,
@@ -136,33 +186,44 @@ data class BrandKit(
 @Serializable
 data class CloudEngineSettings(
     val githubToken: String = "",
-    val githubUsername: String = "",
+    val githubUsername: String = "HackerNext",
     val repoName: String = "forge-render-engine",
     val branch: String = "main",
     val workflowFile: String = "forge-render.yml",
-    val workspaceDir: String = "remotion-engine",
+    val workspaceDir: String = "work",
     val geminiApiKey: String = "",
+    val cloudflareAccountId: String = "",
+    val cloudflareApiToken: String = "",
+    val kaggleUsername: String = "",
+    val kaggleApiKey: String = "",
     val pexelsApiKey: String = "",
     val elevenLabsApiKey: String = "",
-    val falApiKey: String = ""
+    val falApiKey: String = "",
+    val themeMode: ForgeThemeMode = ForgeThemeMode.DARK
 ) {
     fun toGitHubConfig(): GitHubConfig = GitHubConfig(
         token = githubToken,
-        owner = githubUsername,
+        owner = githubUsername.ifBlank { "HackerNext" },
         repo = repoName.ifBlank { "forge-render-engine" },
         branch = branch.ifBlank { "main" },
         workflowFile = workflowFile.ifBlank { "forge-render.yml" },
-        workspaceDir = workspaceDir.ifBlank { "remotion-engine" }
+        workspaceDir = workspaceDir.ifBlank { "work" }
     )
 
     fun isGitHubReady(): Boolean =
         githubToken.isNotBlank() && githubUsername.isNotBlank() && repoName.isNotBlank()
+
+    fun isCloudflareReady(): Boolean =
+        cloudflareAccountId.isNotBlank() && cloudflareApiToken.isNotBlank()
+
+    fun isKaggleReady(): Boolean =
+        kaggleUsername.isNotBlank() && kaggleApiKey.isNotBlank()
 }
 
 @Serializable
 data class AiConfig(
-    val provider: LlmProvider = LlmProvider.DEMO,
-    val model: String = LlmProvider.DEMO.defaultModel,
+    val provider: LlmProvider = LlmProvider.GEMINI,
+    val model: String = LlmProvider.GEMINI.defaultModel,
     val anthropicApiKey: String = "",
     val geminiApiKey: String = "",
     val openAiApiKey: String = "",
@@ -182,11 +243,11 @@ data class AiConfig(
 @Serializable
 data class GitHubConfig(
     val token: String = "",
-    val owner: String = "",
+    val owner: String = "HackerNext",
     val repo: String = "forge-render-engine",
     val branch: String = "main",
     val workflowFile: String = "forge-render.yml",
-    val workspaceDir: String = "remotion-engine"
+    val workspaceDir: String = "work"
 ) {
     fun isConfigured(): Boolean =
         token.isNotBlank() && owner.isNotBlank() && repo.isNotBlank()
@@ -267,8 +328,8 @@ data class StoryboardScene(
     val startFrame: Int,
     val endFrame: Int,
     val transition: String = "spring-slide",
-    val accentHex: String = "#FF6B4A",
-    val backgroundHex: String = "#090B12",
+    val accentHex: String = "#D97757",
+    val backgroundHex: String = "#141413",
     val visualNotes: String = ""
 )
 
@@ -282,6 +343,163 @@ data class StoryboardPlan(
     val totalFrames: Int = 600,
     val scenes: List<StoryboardScene> = emptyList(),
     val audioMood: String = "Warm synth pulse + ducked voiceover"
+)
+
+// ---------------------------------------------------------------------------
+// Antigravity Agentic Workflow Artifacts & Interactive State
+// ---------------------------------------------------------------------------
+
+@Serializable
+data class ResearchFact(
+    val title: String,
+    val detail: String,
+    val sourceUrl: String = ""
+)
+
+@Serializable
+data class ResearchTimelineEvent(
+    val eraOrDate: String,
+    val event: String
+)
+
+@Serializable
+data class ResearchBriefArtifact(
+    val id: String = UUID.randomUUID().toString().take(8),
+    val topic: String,
+    val summary: String,
+    val facts: List<ResearchFact> = emptyList(),
+    val timeline: List<ResearchTimelineEvent> = emptyList(),
+    val visualEraReferences: List<String> = emptyList(),
+    val viralHooks: List<String> = emptyList(),
+    val groundedWithSearch: Boolean = false,
+    val searchQueries: List<String> = emptyList(),
+    val createdAtMs: Long = System.currentTimeMillis()
+)
+
+@Serializable
+data class PlanCharacter(
+    val name: String,
+    val role: String = "Lead",
+    val appearance: String,
+    val voiceTone: String = ""
+)
+
+@Serializable
+data class PlanBeat(
+    val index: Int,
+    val title: String = "",
+    val narrationOrDialogue: String,
+    val speaker: String = "narrator",
+    val shotFraming: String = "Medium close-up",
+    val cameraMotion: String = "zoom_in",
+    val sfxCue: String = "none",
+    val visualPrompt: String = "",
+    val durationSec: Float = 2.8f
+)
+
+@Serializable
+data class PlanComment(
+    val id: String = UUID.randomUUID().toString().take(8),
+    val beatIndex: Int? = null,
+    val targetLabel: String,
+    val commentText: String,
+    val createdAtMs: Long = System.currentTimeMillis()
+)
+
+@Serializable
+data class DirectorPlanArtifact(
+    val id: String = UUID.randomUUID().toString().take(8),
+    val title: String,
+    val logline: String = "",
+    val selectedStack: RenderStack = RenderStack.AUTO,
+    val styleBible: String = "",
+    val characters: List<PlanCharacter> = emptyList(),
+    val beats: List<PlanBeat> = emptyList(),
+    val audioDirection: String = "",
+    val isLocked: Boolean = false,
+    val revision: Int = 1,
+    val createdAtMs: Long = System.currentTimeMillis()
+) {
+    fun toCompactSummary(learnedRules: List<LearnedRule> = emptyList()): String = buildString {
+        appendLine("Title: $title | Stack: ${selectedStack.label} | Beats: ${beats.size} | Rev: $revision")
+        if (logline.isNotBlank()) appendLine("Logline: ${logline.take(200)}")
+        if (characters.isNotEmpty()) {
+            appendLine(
+                "Characters: " + characters.joinToString("; ") {
+                    "${it.name} (${it.role}): ${it.appearance.take(90)}"
+                }
+            )
+        }
+        beats.take(22).forEach { beat ->
+            appendLine(
+                "${beat.index + 1}. [${beat.speaker} | ${beat.shotFraming} | ${beat.cameraMotion} | sfx:${beat.sfxCue}] ${beat.narrationOrDialogue.take(120)}"
+            )
+        }
+        val activeRules = learnedRules.filter { it.enabled }
+        if (activeRules.isNotEmpty()) {
+            appendLine(
+                "Active Rules: " + activeRules.joinToString(" | ") { it.ruleText.take(110) }
+            )
+        }
+    }.trim()
+}
+
+@Serializable
+data class GrillOption(
+    val label: String,
+    val detail: String = "",
+    val isRecommended: Boolean = false
+)
+
+@Serializable
+data class GrillQuestion(
+    val id: String = UUID.randomUUID().toString().take(8),
+    val stepIndex: Int,
+    val totalEstimatedSteps: Int = 5,
+    val category: String,
+    val prompt: String,
+    val options: List<GrillOption> = emptyList()
+)
+
+@Serializable
+data class GrillQaEntry(
+    val category: String,
+    val question: String,
+    val answer: String,
+    val skipped: Boolean = false
+)
+
+@Serializable
+data class GrillSession(
+    val topic: String,
+    val currentQuestion: GrillQuestion? = null,
+    val history: List<GrillQaEntry> = emptyList(),
+    val isAligned: Boolean = false,
+    val alignmentSummary: String = "",
+    val isLoadingNext: Boolean = false
+)
+
+@Serializable
+data class LearnedRule(
+    val id: String = UUID.randomUUID().toString().take(8),
+    val title: String,
+    val ruleText: String,
+    val category: String = "Director",
+    val enabled: Boolean = true,
+    val createdAtMs: Long = System.currentTimeMillis()
+)
+
+@Serializable
+enum class ProposalStatus { PENDING, SAVED, DISMISSED }
+
+@Serializable
+data class RuleProposal(
+    val id: String = UUID.randomUUID().toString().take(8),
+    val title: String,
+    val ruleText: String,
+    val category: String = "Director",
+    val sourceFeedback: String = "",
+    val status: ProposalStatus = ProposalStatus.PENDING
 )
 
 @Serializable
@@ -302,12 +520,30 @@ data class ToolCallRecord(
 enum class MessageRole { USER, ASSISTANT, SYSTEM_EVENT }
 
 @Serializable
+enum class MessageKind {
+    TEXT,
+    STEP_LOG,
+    ERROR_CARD,
+    RESEARCH_ARTIFACT,
+    PLAN_ARTIFACT,
+    RULE_PROPOSAL,
+    VIDEO_ARTIFACT
+}
+
+@Serializable
 data class AgentMessage(
     val id: String = UUID.randomUUID().toString().take(10),
     val role: MessageRole,
     val content: String,
     val thinking: String? = null,
     val toolCalls: List<ToolCallRecord> = emptyList(),
+    val kind: MessageKind = MessageKind.TEXT,
+    val stepSummary: String = "",
+    val stepDetails: List<String> = emptyList(),
+    val errorTitle: String = "",
+    val errorSuggestion: String = "",
+    val ruleProposalId: String? = null,
+    val runId: Long? = null,
     val timestampMs: Long = System.currentTimeMillis()
 )
 
@@ -389,6 +625,7 @@ data class CloudRenderJob(
     val voiceId: String = "en-US-AndrewNeural",
     val compositionId: String = "Main",
     val renderMode: RenderMode = RenderMode.REMOTION_THEN_FFMPEG,
+    val renderStack: RenderStack = RenderStack.AUTO,
     val codec: RenderCodec = RenderCodec.H264,
     val crf: Int = 18,
     val fps: Int = 30,
@@ -423,17 +660,27 @@ data class ForgeProject(
     val directorMode: DirectorMode = DirectorMode.AUTONOMOUS,
     val aspectRatio: VideoAspectRatio = VideoAspectRatio.PORTRAIT_9_16,
     val fps: Int = 30,
-    val durationSec: Int = 20,
+    val durationSec: Int = 35,
     val voiceId: String = "en-US-AndrewNeural",
     val codec: RenderCodec = RenderCodec.H264,
     val crf: Int = 18,
     val renderMode: RenderMode = RenderMode.REMOTION_THEN_FFMPEG,
-    val executionMode: ExecutionMode = ExecutionMode.AUTONOMOUS,
+    val executionMode: ExecutionMode = ExecutionMode.REVIEW,
+    val renderStack: RenderStack = RenderStack.AUTO,
+    val selectedGeminiModelId: String = "gemini-4-hydrogen",
+    val referenceUrl: String = "",
+    val missionStatus: MissionStatus = MissionStatus.IDLE,
     val compositionId: String = "Main",
     val files: List<WorkspaceFile> = emptyList(),
     val attachments: List<MediaAttachment> = emptyList(),
     val storyboard: StoryboardPlan? = null,
     val ffmpegPipeline: FfmpegPipelineSpec = FfmpegPipelineSpec(),
+    val researchBrief: ResearchBriefArtifact? = null,
+    val planArtifact: DirectorPlanArtifact? = null,
+    val pendingPlanComments: List<PlanComment> = emptyList(),
+    val grillSession: GrillSession? = null,
+    val ruleProposals: List<RuleProposal> = emptyList(),
+    val forkedFromTitle: String? = null,
     val messages: List<AgentMessage> = emptyList(),
     val renderJobs: List<CloudRenderJob> = emptyList(),
     val activeVideoPath: String? = null,
@@ -442,6 +689,14 @@ data class ForgeProject(
 ) {
     fun findFile(path: String): WorkspaceFile? =
         files.firstOrNull { it.path == path }
+
+    fun artifactCount(): Int {
+        var count = 0
+        if (researchBrief != null) count++
+        if (planArtifact != null) count++
+        if (!activeVideoPath.isNullOrBlank() || renderJobs.any { !it.localVideoPath.isNullOrBlank() }) count++
+        return count
+    }
 }
 
 data class StarterTemplate(

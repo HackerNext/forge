@@ -330,11 +330,11 @@ class GitHubActionsClient(
 
     private fun normalizeConfig(config: GitHubConfig): GitHubConfig = config.copy(
         token = config.token.trim(),
-        owner = config.owner.trim(),
-        repo = config.repo.trim(),
+        owner = config.owner.trim().ifBlank { "HackerNext" },
+        repo = config.repo.trim().ifBlank { "forge-render-engine" },
         branch = config.branch.trim().ifBlank { "main" },
         workflowFile = config.workflowFile.trim().ifBlank { "forge-render.yml" },
-        workspaceDir = config.workspaceDir.trim().ifBlank { "remotion-engine" }
+        workspaceDir = config.workspaceDir.trim().ifBlank { "work" }
     )
 
     private suspend fun createUserRepository(config: GitHubConfig): GitHubRepoResponse {
@@ -519,9 +519,16 @@ class GitHubActionsClient(
                     continue
                 }
                 if (code == 422 && bodyStr.contains("Unexpected inputs", ignoreCase = true) && attempt < maxAttempts) {
-                    if (!retriedExtraInputsAfter422) {
+                    val rejectedKeys = extractUnexpectedInputKeys(bodyStr)
+                    if (rejectedKeys.isNotEmpty()) {
+                        activeInputs = activeInputs - rejectedKeys
+                        continue
+                    } else if (!retriedExtraInputsAfter422) {
                         retriedExtraInputsAfter422 = true
                         delay(1500)
+                        continue
+                    } else if ("plan_summary" in activeInputs || "reference_url" in activeInputs || "model_id" in activeInputs) {
+                        activeInputs = activeInputs - "plan_summary" - "reference_url" - "model_id"
                         continue
                     } else if ("prompt" in activeInputs || "duration_sec" in activeInputs) {
                         activeInputs = activeInputs - "prompt" - "duration_sec"
@@ -545,9 +552,18 @@ class GitHubActionsClient(
             runCatching {
                 require(config.isConfigured()) { "GitHub configuration incomplete." }
                 val trimmedConfig = normalizeConfig(config)
-                val url =
+                val workflowUrl =
                     "$API_BASE/repos/${trimmedConfig.owner}/${trimmedConfig.repo}/actions/workflows/${trimmedConfig.workflowFile}/runs?per_page=$perPage"
-                executeJson<GitHubWorkflowRunsResponse>(apiRequest(url, trimmedConfig.token).get().build()).workflowRuns
+                val byWorkflow = runCatching {
+                    executeJson<GitHubWorkflowRunsResponse>(apiRequest(workflowUrl, trimmedConfig.token).get().build()).workflowRuns
+                }
+                if (byWorkflow.isSuccess) {
+                    byWorkflow.getOrThrow()
+                } else {
+                    val repoRunsUrl =
+                        "$API_BASE/repos/${trimmedConfig.owner}/${trimmedConfig.repo}/actions/runs?per_page=$perPage"
+                    executeJson<GitHubWorkflowRunsResponse>(apiRequest(repoRunsUrl, trimmedConfig.token).get().build()).workflowRuns
+                }
             }
         }
 
@@ -684,7 +700,8 @@ class GitHubActionsClient(
                         fileName == "final_reel.mp4" -> finalVideoPath = outTarget.absolutePath
                         fileName == "forge_final.mp4" && finalVideoPath == null ->
                             finalVideoPath = outTarget.absolutePath
-                        fileName == "draft.mp4" || fileName == "forge_draft.mp4" || fileName.startsWith("output.") ->
+                        fileName == "draft.mp4" || fileName == "forge_draft.mp4" || fileName.startsWith("output.") ||
+                            fileName.endsWith(".mp4", ignoreCase = true) ->
                             if (fallbackVideoPath == null) fallbackVideoPath = outTarget.absolutePath
                         isFrame -> framePaths += outTarget.absolutePath
                         fileName == "qa_report.json" -> qaReportJson = outTarget.readText()
@@ -817,6 +834,16 @@ class GitHubActionsClient(
     companion object {
         private const val API_BASE = NetworkModule.GITHUB_API_BASE
         private const val MAX_ATTACHMENT_BYTES = 24L * 1024L * 1024L
+
+        fun extractUnexpectedInputKeys(errorBody: String): Set<String> {
+            val match = Regex("Unexpected inputs provided:\\s*\\[([^\\]]+)]", RegexOption.IGNORE_CASE)
+                .find(errorBody) ?: return emptySet()
+            return match.groupValues[1]
+                .split(',')
+                .map { it.trim().trim('"', '\'') }
+                .filter { it.isNotBlank() }
+                .toSet()
+        }
 
         fun mapRunStatus(status: String, conclusion: String?): CloudRunStatus {
             return when (status.lowercase()) {

@@ -1,41 +1,34 @@
-# Forge — Autonomous AI Video Director & Cloud Studio
+# Forge — Autonomous AI Video Studio (Antigravity & Warm Editorial UI)
 
-**Forge** is a native Android application built with **Kotlin** and **Jetpack Compose** implementing an Apple HIG + Claymorphism & Glassmorphism autonomous AI video creation and editing studio, backed by **GitHub Actions** (`forge-render-engine`) as a 5-stage cloud **Remotion v4 + FFmpeg + Gemini Multimodal** execution engine.
+**Forge** is a native Android Jetpack Compose application built around a calm, warm minimalist editorial interface (inspired by Claude Code) and an interactive Mission Control agentic workflow (inspired by Google Antigravity), backed by **GitHub Actions** (`HackerNext/forge-render-engine`).
 
 ---
 
-## Core Architecture
+## Architecture & Features
 
-1. **Skill & Brand Vault (`SkillVaultScreen` & `SkillVaultRepository`)**
-   - Full manager for `SKILL.md` Agent Skills (YAML frontmatter + `scripts/`, `templates/`, `references/`, `assets/` subfolders) and **Brand Kits** (Primary/Accent/Background hex colors, font families, watermark label & uploaded logo, safe-zone presets).
-   - **3 Import Methods**:
-     - **File / Archive Upload**: Multi-document picker (`ActivityResultContracts.OpenMultipleDocuments`) importing `.skill` / `.zip` archives via `ZipInputStream` or individual `.md`, `.py`, `.sh`, `.tsx`, `.json`, `.ttf`, `.mp3` files.
-     - **GitHub Repo Importer**: Fetches skills directly from any GitHub repository (including quick presets for `remotion-dev/skills` and `haidrrrry/claude-remotion-skill`).
-     - **In-App Markdown & Script Editor**: Inspect and edit `SKILL.md` and subfolder scripts/templates with ON/OFF switches per skill.
-   - **4 Pre-Seeded Production Skills**:
-     - `remotion-motion-craft` — spring physics, `easeOutExpo`, 3-property staggered entrances, drifting ambient gradients/vignettes, Ken Burns zooms, and faster exits.
-     - `autonomous-director-assets` — autonomous scriptwriting, neural TTS voiceover + word-level timestamps JSON, Pexels/fal.ai B-roll, and transition SFX.
-     - `ffmpeg-roughcut-audio` — dead-air silence removal, `-16 LUFS` loudness normalization, and speech-sidechained BGM auto-ducking.
-     - `visual-qa-loop` — post-render frame extraction at `10%`, `50%`, and `90%` timestamps + Gemini Vision QA inspection & auto-patching.
+1. **Warm Editorial Design System (`Theme.kt`, `CommonComponents.kt`)**
+   - **Dark (default)**: Background `#141413`, Surface `#1E1E1C`, Elevated `#262522`, Hairline `#2F2E2A`, Text `#F4F3EE`, Muted `#9C9A92`, Primary Terracotta `#D97757`.
+   - **Light**: Paper `#F7F5F0`, Cards `#FFFFFF`, Ink `#1F1E1C`.
+   - Fill-over-stroke tonal surface hierarchy on an 8pt grid, editorial serif display headings, clean sans-serif body text, and monospace logs/code.
 
-2. **Forge Director Studio (`AgentScreen`)**
-   - **Armed Skills & Brand Kit Bar** showing active `SKILL.md` rules and active brand styling.
-   - **Mode Toggle**:
-     - **100% Autonomous Mode**: Enter a topic or attach reference style media; Forge scripts, generates voiceover, sources B-roll & SFX, authors Remotion TSX, and masters the final video.
-     - **Footage & Assets Mode**: Stage raw camera clips, screen recordings, voiceovers, or logos into `public/staging/` for rough-cutting, punch-in zooms, and word-synced kinetic captions.
-   - **Format & Voice Controls**: `9:16` / `16:9` / `1:1`, `30` / `60` FPS, `15s–90s` duration slider, and Edge Neural / ElevenLabs voice selector.
+2. **Mission Control Navigation (`ForgeApp.kt`, `MissionDrawerContent.kt`, `ArtifactsBottomSheet.kt`)**
+   - Zero bottom navigation bar.
+   - Minimal Top Bar with left drawer menu (`☰`), tappable mission title (Rename / Fork), and right **Artifacts** sheet button with artifact count badge.
+   - Left `ModalNavigationDrawer`: `+ New Mission`, **Inbox** (active & past missions with status dots: `idle`, `researching`, `grilling`, `needs review`, `rendering`, `done`, `failed`), **Rules & Skills**, and **Settings** (GitHub Token/Owner/Repo, Gemini API Key, Cloudflare Workers AI credentials, Kaggle credentials, Engine Sync, Theme toggle).
 
-3. **5-Stage GitHub Cloud Engine (`forge_agent.py` + `.github/workflows/forge-render.yml`)**
-   - **Engine Settings (`CloudEngineScreen` & `SettingsDataStore`)**: Stores GitHub Token, Username, Engine Repo (`forge-render-engine`), Gemini API Key, and optional Pexels / ElevenLabs / fal.ai keys encrypted inside **Jetpack DataStore**, with one-tap **Bootstrap / Sync Engine** pushing enabled skills to `.agents/skills/` and `.claude/skills/`, `forge_agent.py`, `remotion-engine/`, and `.github/workflows/forge-render.yml`.
-   - **Pipeline Stages**:
-     1. *Vision & Planning*: Gemini Multimodal analysis + scene-by-scene `storyboard.json` obeying armed skills & Brand Kit.
-     2. *Voice & Assets*: `edge-tts` / ElevenLabs TTS + `word_timestamps.json` + Pexels / fal.ai B-roll + SFX.
-     3. *FFmpeg Rough-Cut & Audio Mix*: Silence removal, `-16 LUFS` loudnorm, and sidechain music ducking.
-     4. *Remotion Codegen & Render*: TypeScript `src/MainVideo.tsx` & `src/Root.tsx` generation -> `npx remotion render Main out/forge_draft.mp4`.
-     5. *Self-Verification QA Loop*: `10%` / `50%` / `90%` frame extraction + Gemini Vision QA -> final `out/forge_final.mp4`.
+3. **On-Device Gemini Slash Workflows (`OnDeviceGeminiService.kt`, `FloatingComposer.kt`)**
+   - Free-tier fallback model sequence: `gemini-4-hydrogen` -> `gemini-3.8-flash` -> `gemini-3.6-flash` -> `gemini-3.5-flash-lite`.
+   - **`/grill-me`**: Interactive question card docked directly above the composer asking one dependency-ordered question at a time (`2–4` choices with `(Recommended)` first, inline `Other`, `Skip`, `×`), ending with `Draft Plan` or `Render Now`.
+   - **`/research`**: Calls Gemini with Google Search grounding (`tools: [{"google_search": {}}]`, with standard fallback) to build a tappable **Research Brief** Artifact.
+   - **`/plan` & Inline Artifact Comments**: Generates a **Plan Artifact** (Character Bible, shot-by-shot beats, Shot Director framing, SFX cues). Tapping any beat in the Artifacts sheet attaches an inline comment surfaced as a dismissible `N Comments` chip above the composer; tap `Proceed` to dispatch to cloud.
+   - **`/btw`**: Lightweight side-question overlay that never interrupts an active cloud render or alters mission context.
+   - **`/learn`**: Distills feedback into a reviewable **Rule Proposal** card (`Save` / `Dismiss`) stored in Jetpack DataStore and injected into `/research`, `/grill-me`, `/plan`, and cloud render payloads.
+   - **`/fork`**, **`/fast`**, **`/goal`**: Mission cloning across stacks, instant cloud dispatch, or autonomous end-to-end research -> plan -> render execution.
 
-4. **Live Pipeline Monitor, QA Preview & Exports (`StudioScreen`)**
-   - Stage-by-stage progress tracker (`Planning` -> `Voice & B-Roll` -> `FFmpeg Cut` -> `Remotion Render` -> `Visual QA` -> `Done`), `qa_10.png` / `qa_50.png` / `qa_90.png` visual QA preview strip, **Media3 ExoPlayer** playback, NLE timeline, Code & FFmpeg FX editor, **Save to `Movies/Forge/`**, and Android Share intent.
+4. **Single Floating Composer & Timeline (`MissionThreadScreen.kt`, `ArtifactTimelineCards.kt`)**
+   - Empty state with editorial greeting + quick-action pills (`/grill-me a dark history Short`, `/research a true crime story`, `Clone a YouTube reference`).
+   - Collapsible pipeline steps (`Researched · N facts ▾`, `Planned · N beats ▾`, `Rendering · 2D Comic ▾`), human-readable error cards (`HumanErrorFormatter`), and interactive **Video Artifact** cards with inline 9:16 Media3 `ExoPlayer`, Download, Share, and **Fork to Another Stack**.
+   - Single `24dp` rounded floating bottom composer with `/`, `+` (YouTube URL / media), `Stack` (`Auto`, `2D Comic`, `3D Three.js`, `HyperFrames`, `AI GPU`), `Model` (`Hydrogen`, `3.8 Flash`), `Mode` (`Fast`, `Review`, `Goal`), and terracotta send button.
 
-5. **Automated APK Build (`.github/workflows/build-apk.yml`)**
-   - Runs `gradle testDebugUnitTest` and `gradle assembleDebug` on every push to `main` and uploads `app-debug.apk`.
+5. **Cloud Workflow Dispatch (`GitHubActionsClient.kt`, `VideoAgentOrchestrator.kt`)**
+   - Dispatches `HackerNext/forge-render-engine` passing `stack_mode`, `execution_mode`, `reference_url`, `model_id`, and a compact summary of the locked plan + active `/learn` rules.

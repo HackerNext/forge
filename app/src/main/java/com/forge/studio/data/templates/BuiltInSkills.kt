@@ -10,22 +10,22 @@ object BuiltInSkills {
     fun defaultBrandKits(): List<BrandKit> = listOf(
         BrandKit(
             id = "forge-obsidian",
-            name = "Forge Obsidian",
-            primaryHex = "#FF6B4A",
-            accentHex = "#38BDF8",
-            backgroundHex = "#090B12",
-            fontFamily = "Inter",
+            name = "Warm Charcoal",
+            primaryHex = "#D97757",
+            accentHex = "#9C9A92",
+            backgroundHex = "#141413",
+            fontFamily = "Georgia",
             watermarkLabel = "FORGE STUDIO",
             safeZonePreset = SafeZonePreset.REELS_9_16
         ),
         BrandKit(
             id = "apple-glass-indigo",
-            name = "Midnight Glass",
-            primaryHex = "#6366F1",
-            accentHex = "#10D9A1",
-            backgroundHex = "#0B0F1A",
-            fontFamily = "SF Pro Display",
-            watermarkLabel = "MIDNIGHT LABS",
+            name = "Editorial Paper",
+            primaryHex = "#D97757",
+            accentHex = "#747169",
+            backgroundHex = "#F7F5F0",
+            fontFamily = "Georgia",
+            watermarkLabel = "FORGE EDITORIAL",
             safeZonePreset = SafeZonePreset.YOUTUBE_16_9
         )
     )

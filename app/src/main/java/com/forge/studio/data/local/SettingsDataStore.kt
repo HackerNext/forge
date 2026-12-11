@@ -11,6 +11,7 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.forge.studio.data.remote.llm.GeminiLlmClient
 import com.forge.studio.domain.model.AiConfig
 import com.forge.studio.domain.model.CloudEngineSettings
+import com.forge.studio.domain.model.LearnedRule
 import com.forge.studio.domain.model.LlmProvider
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -55,6 +56,12 @@ class SettingsDataStore(private val context: Context) {
         }
     }
 
+    val learnedRulesFlow: Flow<List<LearnedRule>> = context.forgeDataStore.data.map { prefs ->
+        val raw = prefs[KEY_LEARNED_RULES]
+        if (raw.isNullOrBlank()) emptyList()
+        else runCatching { json.decodeFromString<List<LearnedRule>>(raw) }.getOrDefault(emptyList())
+    }
+
     suspend fun loadEngineSettings(): CloudEngineSettings = engineSettingsFlow.first()
 
     suspend fun saveEngineSettings(settings: CloudEngineSettings) {
@@ -70,6 +77,15 @@ class SettingsDataStore(private val context: Context) {
         val encoded = encryptString(json.encodeToString(config))
         context.forgeDataStore.edit { prefs ->
             prefs[KEY_AI_CONFIG] = encoded
+        }
+    }
+
+    suspend fun loadLearnedRules(): List<LearnedRule> = learnedRulesFlow.first()
+
+    suspend fun saveLearnedRules(rules: List<LearnedRule>) {
+        val encoded = json.encodeToString(rules)
+        context.forgeDataStore.edit { prefs ->
+            prefs[KEY_LEARNED_RULES] = encoded
         }
     }
 
@@ -127,6 +143,7 @@ class SettingsDataStore(private val context: Context) {
     companion object {
         private val KEY_ENGINE_SETTINGS = stringPreferencesKey("encrypted_engine_settings")
         private val KEY_AI_CONFIG = stringPreferencesKey("encrypted_ai_config")
+        private val KEY_LEARNED_RULES = stringPreferencesKey("learned_rules_json")
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val KEY_ALIAS = "forge_studio_aes_key_v2"
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
