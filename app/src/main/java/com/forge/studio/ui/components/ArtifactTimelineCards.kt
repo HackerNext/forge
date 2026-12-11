@@ -41,6 +41,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -643,34 +644,37 @@ fun InlineExoPlayer(
 ) {
     val context = LocalContext.current
     val palette = ForgeTheme.palette
-    val exoPlayer = remember(videoPath) {
-        ExoPlayer.Builder(context).build().apply {
-            setMediaItem(MediaItem.fromUri(Uri.fromFile(File(videoPath))))
-            repeatMode = Player.REPEAT_MODE_ALL
-            prepare()
-            playWhenReady = false
+
+    key(videoPath) {
+        val exoPlayer = remember(videoPath) {
+            ExoPlayer.Builder(context).build().apply {
+                setMediaItem(MediaItem.fromUri(Uri.fromFile(File(videoPath))))
+                repeatMode = Player.REPEAT_MODE_ALL
+                prepare()
+                playWhenReady = false
+            }
         }
-    }
 
-    DisposableEffect(exoPlayer) {
-        onDispose { exoPlayer.release() }
-    }
+        DisposableEffect(exoPlayer) {
+            onDispose { exoPlayer.release() }
+        }
 
-    Box(
-        modifier = modifier
-            .clip(RoundedCornerShape(16.dp))
-            .background(palette.codeBg)
-            .border(1.dp, palette.hairline, RoundedCornerShape(16.dp))
-    ) {
-        AndroidView(
-            factory = { ctx ->
-                PlayerView(ctx).apply {
-                    player = exoPlayer
-                    useController = true
-                }
-            },
-            update = { view -> view.player = exoPlayer },
-            modifier = Modifier.matchParentSize()
-        )
+        Box(
+            modifier = modifier
+                .clip(RoundedCornerShape(16.dp))
+                .background(palette.codeBg)
+                .border(1.dp, palette.hairline, RoundedCornerShape(16.dp))
+        ) {
+            AndroidView(
+                factory = { ctx ->
+                    PlayerView(ctx).apply {
+                        player = exoPlayer
+                        useController = true
+                    }
+                },
+                update = { view -> view.player = exoPlayer },
+                modifier = Modifier.matchParentSize()
+            )
+        }
     }
 }

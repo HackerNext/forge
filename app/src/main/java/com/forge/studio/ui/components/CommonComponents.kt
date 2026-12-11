@@ -34,12 +34,14 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -366,9 +368,12 @@ fun HumanErrorCard(
     message: String,
     suggestion: String,
     onOpenSettings: (() -> Unit)? = null,
+    onDismiss: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val palette = ForgeTheme.palette
+    var collapsed by remember(title, message) { mutableStateOf(false) }
+
     Surface(
         color = palette.errorSoft,
         shape = RoundedCornerShape(16.dp),
@@ -380,53 +385,95 @@ fun HumanErrorCard(
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Row(
+                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.ErrorOutline,
-                    contentDescription = null,
-                    tint = palette.error,
-                    modifier = Modifier.size(18.dp)
-                )
-                Text(
-                    text = title.ifBlank { "Unable to complete step" },
-                    color = palette.text,
-                    style = MaterialTheme.typography.titleSmall
-                )
-            }
-            Text(
-                text = message,
-                color = palette.textSecondary,
-                style = MaterialTheme.typography.bodyMedium
-            )
-            if (suggestion.isNotBlank()) {
-                Text(
-                    text = suggestion,
-                    color = palette.muted,
-                    style = MaterialTheme.typography.bodySmall
-                )
-            }
-            if (onOpenSettings != null && (
-                    title.contains("key", ignoreCase = true) ||
-                        title.contains("token", ignoreCase = true) ||
-                        title.contains("GitHub", ignoreCase = true) ||
-                        title.contains("workflow", ignoreCase = true)
-                    )
-            ) {
-                Spacer(Modifier.height(2.dp))
-                Surface(
-                    onClick = onOpenSettings,
-                    color = palette.surface,
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, palette.hairline)
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text(
-                        text = "Open Settings",
-                        color = palette.accent,
-                        style = MaterialTheme.typography.labelLarge,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                    Icon(
+                        imageVector = Icons.Rounded.ErrorOutline,
+                        contentDescription = null,
+                        tint = palette.error,
+                        modifier = Modifier.size(18.dp)
                     )
+                    Text(
+                        text = title.ifBlank { "Unable to complete step" },
+                        color = palette.text,
+                        style = MaterialTheme.typography.titleSmall,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    IconButton(
+                        onClick = { collapsed = !collapsed },
+                        modifier = Modifier.size(28.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (collapsed) Icons.Rounded.ExpandMore else Icons.Rounded.ExpandLess,
+                            contentDescription = if (collapsed) "Expand error" else "Collapse error",
+                            tint = palette.muted,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                    if (onDismiss != null) {
+                        IconButton(
+                            onClick = onDismiss,
+                            modifier = Modifier.size(28.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Dismiss error",
+                                tint = palette.muted,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                }
+            }
+            AnimatedVisibility(visible = !collapsed) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = message,
+                        color = palette.textSecondary,
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    if (suggestion.isNotBlank()) {
+                        Text(
+                            text = suggestion,
+                            color = palette.muted,
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                    if (onOpenSettings != null && (
+                            title.contains("key", ignoreCase = true) ||
+                                title.contains("token", ignoreCase = true) ||
+                                title.contains("GitHub", ignoreCase = true) ||
+                                title.contains("workflow", ignoreCase = true)
+                            )
+                    ) {
+                        Spacer(Modifier.height(2.dp))
+                        Surface(
+                            onClick = onOpenSettings,
+                            color = palette.surface,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, palette.hairline)
+                        ) {
+                            Text(
+                                text = "Open Settings",
+                                color = palette.accent,
+                                style = MaterialTheme.typography.labelLarge,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
                 }
             }
         }

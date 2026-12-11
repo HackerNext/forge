@@ -232,11 +232,19 @@ fun SettingsScreen(
         // 3. Gemini API Key (On-Device /grill-me, /research, /plan, /btw, /learn)
         item {
             EditorialCard(containerColor = palette.surface) {
-                Text(
-                    text = "Gemini API",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = palette.text
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "Gemini API",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = palette.text
+                    )
+                    if (draft.geminiApiKey.isNotBlank()) {
+                        StatusBadge(label = "Saved", color = palette.success)
+                    }
+                }
                 Spacer(Modifier.height(4.dp))
                 Text(
                     text = "Fallback chain: gemini-4-hydrogen -> 3.8-flash -> 3.6-flash -> 3.5-flash-lite",
@@ -264,6 +272,15 @@ fun SettingsScreen(
                     shape = RoundedCornerShape(12.dp),
                     colors = settingsInputColors()
                 )
+                Spacer(Modifier.height(10.dp))
+                ElasticGlassOutlinedButton(
+                    onClick = { viewModel.saveEngineSettings(draft) },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Rounded.Save, null, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Save Gemini Key", fontSize = 13.sp)
+                }
             }
         }
 

@@ -70,6 +70,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.serialization.encodeToString
@@ -161,6 +162,7 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
     private var activeLocalWorkflowJob: Job? = null
     private var activeRenderJob: Job? = null
     private var activeBtwJob: Job? = null
+    private var hasSyncedRemoteRunsOnBoot = false
 
     init {
         val loadedProjects = projectStore.loadAllProjects()
@@ -182,18 +184,37 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
         )
 
         viewModelScope.launch {
-            val engineCfg = settingsStore.loadEngineSettings()
-            val aiCfg = resolveAgentAiConfig(settingsStore.loadAiConfig(), engineCfg)
-            val rules = settingsStore.loadLearnedRules()
-            _uiState.update {
-                it.copy(
-                    engineSettings = engineCfg,
-                    aiConfig = aiCfg,
-                    learnedRules = rules
-                )
-            }
-            if (engineCfg.isGitHubReady()) {
-                refreshRemoteRuns()
+            combine(
+                settingsStore.engineSettingsFlow,
+                settingsStore.aiConfigFlow,
+                settingsStore.learnedRulesFlow
+            ) { engineCfg, rawAiCfg, rules ->
+                Triple(engineCfg, resolveAgentAiConfig(rawAiCfg, engineCfg), rules)
+            }.collect { (engineCfg, aiCfg, rules) ->
+                val hasGeminiKey = engineCfg.geminiApiKey.isNotBlank() || aiCfg.geminiApiKey.isNotBlank()
+                if (hasGeminiKey) {
+                    clearMissingGeminiKeyErrorsAcrossProjects()
+                }
+                _uiState.update { state ->
+                    val nextBtw = if (
+                        hasGeminiKey &&
+                        state.btwOverlay?.error?.title.equals("Gemini API key needed", ignoreCase = true)
+                    ) {
+                        null
+                    } else {
+                        state.btwOverlay
+                    }
+                    state.copy(
+                        engineSettings = engineCfg,
+                        aiConfig = aiCfg,
+                        learnedRules = rules,
+                        btwOverlay = nextBtw
+                    )
+                }
+                if (engineCfg.isGitHubReady() && !hasSyncedRemoteRunsOnBoot) {
+                    hasSyncedRemoteRunsOnBoot = true
+                    refreshRemoteRuns()
+                }
             }
         }
     }
@@ -209,7 +230,7 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
         val proj = _uiState.value.activeProject
         val resolvedTab = tab ?: when {
             proj.planArtifact != null -> ArtifactTab.PLAN
-            !proj.activeVideoPath.isNullOrBlank() || proj.renderJobs.any { !it.localVideoPath.isNullOrBlank() } ->
+            ProjectLifecycle.resolvedVideoPathForMission(proj) != null ->
                 ArtifactTab.VIDEO
             proj.researchBrief != null -> ArtifactTab.RESEARCH
             else -> ArtifactTab.WORKSPACE
@@ -511,20 +532,35 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         val curr = _uiState.value.activeProject
-        val resolvedTopic = topicInput.trim()
-            .ifBlank { curr.lastPrompt.trim() }
-            .ifBlank { curr.researchBrief?.topic.orEmpty() }
-            .ifBlank { "Short-form vertical video story" }
+        val explicitTopic = topicInput.trim()
+        val resolvedTopic = if (explicitTopic.isNotBlank()) {
+            explicitTopic
+        } else {
+            ProjectLifecycle.resolveMissionTopic(curr)
+        }
+        if (resolvedTopic.isBlank()) {
+            showMessage("Enter a topic after /grill-me (e.g. /grill-me how the Mughal empire fell).")
+            return
+        }
 
-        var updated = ensureMissionInitialized(curr, resolvedTopic)
-        if (topicInput.isNotBlank()) {
+        val isNewTopicInThread = explicitTopic.isNotBlank() &&
+            curr.originalTopic.isNotBlank() &&
+            !explicitTopic.equals(curr.originalTopic, ignoreCase = true)
+
+        var updated = ensureMissionInitialized(curr, resolvedTopic, preserveExistingTopic = false)
+        if (explicitTopic.isNotBlank()) {
             updated = appendMessage(
                 updated,
-                AgentMessage(role = MessageRole.USER, content = "/grill-me ${topicInput.trim()}")
+                AgentMessage(role = MessageRole.USER, content = "/grill-me $explicitTopic")
             )
         }
         updated = updated.copy(
             missionStatus = MissionStatus.GRILLING,
+            originalTopic = resolvedTopic,
+            grillHistory = if (isNewTopicInThread) emptyList() else curr.grillHistory,
+            grillAlignmentSummary = if (isNewTopicInThread) "" else curr.grillAlignmentSummary,
+            planArtifact = if (isNewTopicInThread) null else curr.planArtifact,
+            pendingPlanComments = if (isNewTopicInThread) emptyList() else curr.pendingPlanComments,
             grillSession = GrillSession(
                 topic = resolvedTopic,
                 isLoadingNext = true
@@ -547,11 +583,18 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
             answer = clean,
             skipped = false
         )
+        val nextHistory = session.history + entry
         val updatedSession = session.copy(
-            history = session.history + entry,
+            history = nextHistory,
             isLoadingNext = true
         )
-        val updated = curr.copy(grillSession = updatedSession, missionStatus = MissionStatus.GRILLING)
+        val exactTopic = ProjectLifecycle.resolveMissionTopic(curr, session.topic)
+        val updated = curr.copy(
+            grillSession = updatedSession,
+            originalTopic = exactTopic.ifBlank { curr.originalTopic },
+            grillHistory = nextHistory,
+            missionStatus = MissionStatus.GRILLING
+        )
         saveAndUpdateProject(updated)
         fetchNextGrillStep(updated.id)
     }
@@ -567,11 +610,15 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
             answer = "Skipped",
             skipped = true
         )
+        val nextHistory = session.history + entry
         val updatedSession = session.copy(
-            history = session.history + entry,
+            history = nextHistory,
             isLoadingNext = true
         )
-        val updated = curr.copy(grillSession = updatedSession)
+        val updated = curr.copy(
+            grillSession = updatedSession,
+            grillHistory = nextHistory
+        )
         saveAndUpdateProject(updated)
         fetchNextGrillStep(updated.id)
     }
@@ -579,31 +626,60 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
     fun dismissGrillSession() {
         val curr = _uiState.value.activeProject
         val nextStatus = if (curr.planArtifact != null) MissionStatus.NEEDS_REVIEW else MissionStatus.IDLE
-        saveAndUpdateProject(curr.copy(grillSession = null, missionStatus = nextStatus))
+        saveAndUpdateProject(
+            curr.copy(
+                grillSession = null,
+                originalTopic = ProjectLifecycle.resolveMissionTopic(curr).ifBlank { curr.originalTopic },
+                grillHistory = ProjectLifecycle.resolveEffectiveGrillHistory(curr),
+                grillAlignmentSummary = curr.grillSession?.alignmentSummary?.ifBlank { null }
+                    ?: curr.grillAlignmentSummary,
+                missionStatus = nextStatus
+            )
+        )
     }
 
     fun draftPlanFromGrill() {
         val curr = _uiState.value.activeProject
         val session = curr.grillSession
-        val topic = session?.topic?.ifBlank { curr.lastPrompt }.orEmpty()
-        saveAndUpdateProject(curr.copy(grillSession = session?.copy(currentQuestion = null)))
-        runPlanDraftOrRefine(instructions = topic, skipAppendUserMessage = true)
+        val exactTopic = ProjectLifecycle.resolveMissionTopic(curr, session?.topic.orEmpty())
+        val history = ProjectLifecycle.resolveEffectiveGrillHistory(curr)
+        val alignment = session?.alignmentSummary?.ifBlank { null } ?: curr.grillAlignmentSummary
+        val combinedBrief = ProjectLifecycle.buildCombinedGrillBrief(
+            topic = exactTopic,
+            history = history,
+            alignmentSummary = alignment
+        )
+        saveAndUpdateProject(
+            curr.copy(
+                originalTopic = exactTopic.ifBlank { curr.originalTopic },
+                lastPrompt = exactTopic.ifBlank { curr.lastPrompt },
+                grillHistory = history,
+                grillAlignmentSummary = alignment,
+                grillSession = session?.copy(currentQuestion = null)
+            )
+        )
+        runPlanDraftOrRefine(
+            instructions = combinedBrief.ifBlank { exactTopic },
+            skipAppendUserMessage = true,
+            preserveOriginalTopic = exactTopic
+        )
     }
 
     fun renderNowFromGrill() {
         val curr = _uiState.value.activeProject
         val session = curr.grillSession
-        val answersNote = session?.history
-            ?.filter { !it.skipped }
-            ?.joinToString(" | ") { "${it.category}: ${it.answer}" }
-            .orEmpty()
-        val topic = buildString {
-            append(session?.topic?.ifBlank { curr.lastPrompt } ?: curr.name)
-            if (answersNote.isNotBlank()) append("\nDirection: $answersNote")
-        }
-        val cleared = curr.copy(grillSession = null)
+        val exactTopic = ProjectLifecycle.resolveMissionTopic(curr, session?.topic.orEmpty())
+        val history = ProjectLifecycle.resolveEffectiveGrillHistory(curr)
+        val alignment = session?.alignmentSummary?.ifBlank { null } ?: curr.grillAlignmentSummary
+        val cleared = curr.copy(
+            originalTopic = exactTopic.ifBlank { curr.originalTopic },
+            lastPrompt = exactTopic.ifBlank { curr.lastPrompt },
+            grillHistory = history,
+            grillAlignmentSummary = alignment,
+            grillSession = null
+        )
         saveAndUpdateProject(cleared)
-        dispatchCloudWorkflow(cleared, ExecutionMode.FAST, topic)
+        dispatchCloudWorkflow(cleared, ExecutionMode.FAST, exactTopic)
     }
 
     private fun fetchNextGrillStep(projectId: String) {
@@ -641,7 +717,13 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
                         alignmentSummary = step.alignmentSummary,
                         isLoadingNext = false
                     )
-                    var nextProj = liveProj.copy(grillSession = nextSession)
+                    var nextProj = liveProj.copy(
+                        grillSession = nextSession,
+                        originalTopic = ProjectLifecycle.resolveMissionTopic(liveProj, liveSession.topic)
+                            .ifBlank { liveProj.originalTopic },
+                        grillHistory = nextSession.history,
+                        grillAlignmentSummary = step.alignmentSummary.ifBlank { liveProj.grillAlignmentSummary }
+                    )
                     if (step.isAligned) {
                         val answeredCount = nextSession.history.count { !it.skipped }
                         nextProj = appendMessage(
@@ -690,7 +772,7 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
-        var updated = ensureMissionInitialized(curr, topic)
+        var updated = ensureMissionInitialized(curr, topic, preserveExistingTopic = topicInput.isBlank())
         if (!skipAppendUserMessage) {
             updated = appendMessage(
                 updated,
@@ -760,7 +842,11 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
     // -----------------------------------------------------------------------
     // /plan & Inline Artifact Comments
     // -----------------------------------------------------------------------
-    fun runPlanDraftOrRefine(instructions: String = "", skipAppendUserMessage: Boolean = false) {
+    fun runPlanDraftOrRefine(
+        instructions: String = "",
+        skipAppendUserMessage: Boolean = false,
+        preserveOriginalTopic: String? = null
+    ) {
         val apiKey = resolveGeminiApiKey()
         if (apiKey.isBlank()) {
             appendMissingGeminiKeyError(_uiState.value.activeProject)
@@ -768,16 +854,23 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
         }
         val curr = _uiState.value.activeProject
         val cleanInst = instructions.trim()
-        val effectiveTopic = cleanInst
-            .ifBlank { curr.lastPrompt.trim() }
-            .ifBlank { curr.researchBrief?.topic.orEmpty() }
-            .ifBlank { curr.grillSession?.topic.orEmpty() }
-        if (effectiveTopic.isBlank() && curr.planArtifact == null) {
+        val isMetaInstruction = ProjectLifecycle.isRefinementInstruction(cleanInst)
+        val exactTopic = preserveOriginalTopic?.trim()?.takeIf { it.isNotBlank() }
+            ?: ProjectLifecycle.resolveMissionTopic(
+                curr,
+                if (isMetaInstruction || cleanInst.startsWith("Topic:", ignoreCase = true)) "" else cleanInst
+            )
+        val effectiveInstructions = cleanInst.ifBlank { exactTopic }
+        if (effectiveInstructions.isBlank() && curr.planArtifact == null) {
             showMessage("Describe your video concept or run /research first.")
             return
         }
 
-        var updated = ensureMissionInitialized(curr, effectiveTopic)
+        var updated = if (exactTopic.isNotBlank()) {
+            ensureMissionInitialized(curr, exactTopic, preserveExistingTopic = true)
+        } else {
+            curr
+        }
         if (!skipAppendUserMessage && cleanInst.isNotBlank()) {
             updated = appendMessage(
                 updated,
@@ -797,7 +890,7 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
                     apiKey = apiKey,
                     preferredModel = proj.selectedGeminiModelId,
                     project = proj,
-                    instructions = effectiveTopic,
+                    instructions = effectiveInstructions,
                     learnedRules = _uiState.value.learnedRules,
                     existingPlan = proj.planArtifact,
                     pendingComments = proj.pendingPlanComments
@@ -880,21 +973,27 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
     fun proceedWithPlanArtifact() {
         val curr = _uiState.value.activeProject
         val locked = curr.planArtifact?.copy(isLocked = true)
+        val exactTopic = ProjectLifecycle.resolveMissionTopic(curr)
+            .ifBlank { locked?.title.orEmpty() }
+            .ifBlank { curr.name }
+        val preservedHistory = ProjectLifecycle.resolveEffectiveGrillHistory(curr)
+        val preservedAlignment = curr.grillSession?.alignmentSummary?.ifBlank { null }
+            ?: curr.grillAlignmentSummary
         val updated = curr.copy(
             planArtifact = locked,
             pendingPlanComments = emptyList(),
+            originalTopic = exactTopic.ifBlank { curr.originalTopic },
+            grillHistory = preservedHistory,
+            grillAlignmentSummary = preservedAlignment,
             grillSession = null
         )
         saveAndUpdateProject(updated)
         closeArtifactsSheet()
 
-        val topic = updated.lastPrompt
-            .ifBlank { locked?.title.orEmpty() }
-            .ifBlank { updated.name }
         dispatchCloudWorkflow(
             project = updated,
             mode = updated.executionMode,
-            topicInput = topic
+            topicInput = exactTopic
         )
     }
 
@@ -1111,14 +1210,13 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
     // -----------------------------------------------------------------------
     private fun runFastMode(promptArg: String) {
         val curr = _uiState.value.activeProject
-        val topic = promptArg.trim()
-            .ifBlank { curr.lastPrompt.trim() }
-            .ifBlank { curr.planArtifact?.title.orEmpty() }
+        val topic = ProjectLifecycle.resolveMissionTopic(curr, promptArg)
         if (topic.isBlank()) {
             showMessage("Add a prompt after /fast (e.g. /fast dark noir detective story).")
             return
         }
-        var updated = ensureMissionInitialized(curr, topic).copy(executionMode = ExecutionMode.FAST)
+        var updated = ensureMissionInitialized(curr, topic, preserveExistingTopic = promptArg.isBlank())
+            .copy(executionMode = ExecutionMode.FAST)
         if (promptArg.isNotBlank()) {
             updated = appendMessage(updated, AgentMessage(role = MessageRole.USER, content = "/fast $topic"))
         }
@@ -1128,14 +1226,13 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun runGoalMode(promptArg: String) {
         val curr = _uiState.value.activeProject
-        val topic = promptArg.trim()
-            .ifBlank { curr.lastPrompt.trim() }
-            .ifBlank { curr.name.takeIf { it != "New Mission" && it != "Forge Launch Reel" }.orEmpty() }
+        val topic = ProjectLifecycle.resolveMissionTopic(curr, promptArg)
         if (topic.isBlank()) {
             showMessage("Add a goal prompt after /goal.")
             return
         }
-        var updated = ensureMissionInitialized(curr, topic).copy(executionMode = ExecutionMode.GOAL)
+        var updated = ensureMissionInitialized(curr, topic, preserveExistingTopic = promptArg.isBlank())
+            .copy(executionMode = ExecutionMode.GOAL)
         if (promptArg.isNotBlank()) {
             updated = appendMessage(updated, AgentMessage(role = MessageRole.USER, content = "/goal $topic"))
         }
@@ -1275,35 +1372,35 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
 
         val activeRules = state.learnedRules.filter { it.enabled }
         val plan = project.planArtifact
-        val compactPlanSummary = plan?.toCompactSummary(activeRules)
-            ?: buildString {
-                if (activeRules.isNotEmpty()) {
-                    appendLine("Active Rules: " + activeRules.joinToString(" | ") { it.ruleText.take(100) })
-                }
-            }.trim()
-
-        val enrichedPrompt = buildString {
-            append(topicInput.trim().ifBlank { project.name })
-            if (compactPlanSummary.isNotBlank()) {
-                append("\n\n=== LOCKED PLAN & RULES ===\n")
-                append(compactPlanSummary.take(3500))
-            }
-        }
+        val exactTopic = ProjectLifecycle.resolveMissionTopic(project, topicInput)
+            .ifBlank { topicInput.trim() }
+            .ifBlank { project.name }
+        val preDispatchProject = project.copy(
+            originalTopic = exactTopic.ifBlank { project.originalTopic },
+            lastPrompt = exactTopic.ifBlank { project.lastPrompt },
+            grillHistory = ProjectLifecycle.resolveEffectiveGrillHistory(project),
+            grillAlignmentSummary = project.grillSession?.alignmentSummary?.ifBlank { null }
+                ?: project.grillAlignmentSummary,
+            executionMode = mode,
+            missionStatus = MissionStatus.RENDERING,
+            activeVideoPath = null
+        )
+        val compactPlanSummary = ProjectLifecycle.buildCloudPlanSummary(preDispatchProject, activeRules, exactTopic)
+        val enrichedPrompt = ProjectLifecycle.buildCloudDispatchPrompt(preDispatchProject, exactTopic, compactPlanSummary)
 
         val jobId = "fg_${System.currentTimeMillis().toString().takeLast(7)}_${UUID.randomUUID().toString().take(4)}"
         val dispatchExtras = linkedMapOf(
-            "stack_mode" to project.renderStack.cliValue,
+            "stack_mode" to preDispatchProject.renderStack.cliValue,
             "execution_mode" to mode.cliValue,
-            "reference_url" to project.referenceUrl.trim(),
-            "model_id" to GeminiLlmClient.normalizeModelId(project.selectedGeminiModelId),
-            "plan_summary" to compactPlanSummary.take(3500)
+            "reference_url" to preDispatchProject.referenceUrl.trim(),
+            "model_id" to GeminiLlmClient.normalizeModelId(preDispatchProject.selectedGeminiModelId),
+            "aspect_ratio" to preDispatchProject.aspectRatio.label,
+            "plan_summary" to compactPlanSummary
         )
+        val allKnownRunIds = state.projects
+            .flatMap { p -> p.renderJobs.mapNotNull { it.runId } }
+            .toSet()
 
-        val preDispatchProject = project.copy(
-            lastPrompt = topicInput.trim().ifBlank { project.lastPrompt },
-            executionMode = mode,
-            missionStatus = MissionStatus.RENDERING
-        )
         saveAndUpdateProject(preDispatchProject)
 
         activeRenderJob = viewModelScope.launch {
@@ -1312,7 +1409,7 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(
                         isDispatchingRender = true,
                         agentPhase = AgentPhase.RENDERING_CLOUD,
-                        agentStatusMessage = "Dispatching ${project.renderStack.shortLabel} to ${gh.repoSlug()}..."
+                        agentStatusMessage = "Dispatching ${preDispatchProject.renderStack.shortLabel} to ${gh.repoSlug()}..."
                     )
                 }
 
@@ -1337,6 +1434,7 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
                     jobId = jobId,
                     topic = enrichedPrompt,
                     dispatchExtras = dispatchExtras,
+                    allKnownRunIds = allKnownRunIds,
                     onProjectUpdated = { updated -> saveAndUpdateProject(updated) },
                     onStatus = { status ->
                         _uiState.update {
@@ -1357,7 +1455,8 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
 
                 if (result.isSuccess) {
                     val finishedProj = result.getOrThrow()
-                    val latestJob = finishedProj.renderJobs.firstOrNull()
+                    val latestJob = finishedProj.renderJobs.firstOrNull { it.jobId == jobId }
+                        ?: finishedProj.renderJobs.firstOrNull { it.status == CloudRunStatus.COMPLETED_SUCCESS }
                     val stepDetails = latestJob?.steps?.map { st ->
                         val mark = if (st.conclusion == "success") "done" else st.status
                         "${st.number}. ${st.name} ($mark)"
@@ -1375,16 +1474,18 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
                             runId = latestJob?.runId
                         )
                     )
-                    finalized = appendMessage(
-                        finalized,
-                        AgentMessage(
-                            role = MessageRole.ASSISTANT,
-                            kind = MessageKind.VIDEO_ARTIFACT,
-                            content = latestJob?.qaReport?.verdict?.ifBlank { null }
-                                ?: "Render ready for review and export.",
-                            runId = latestJob?.runId
+                    if (latestJob != null && !latestJob.localVideoPath.isNullOrBlank()) {
+                        finalized = appendMessage(
+                            finalized,
+                            AgentMessage(
+                                role = MessageRole.ASSISTANT,
+                                kind = MessageKind.VIDEO_ARTIFACT,
+                                content = latestJob.qaReport?.verdict?.ifBlank { null }
+                                    ?: "Render ready for review and export.",
+                                runId = latestJob.runId
+                            )
                         )
-                    )
+                    }
                     saveAndUpdateProject(finalized)
                     _uiState.update {
                         it.copy(
@@ -1396,7 +1497,10 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
                 } else {
                     val formatted = HumanErrorFormatter.format(result.exceptionOrNull())
                     val failedProj = appendErrorCard(
-                        latestProj.copy(missionStatus = MissionStatus.FAILED),
+                        latestProj.copy(
+                            missionStatus = MissionStatus.FAILED,
+                            activeVideoPath = null
+                        ),
                         formatted
                     )
                     saveAndUpdateProject(failedProj)
@@ -1656,8 +1760,47 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
     // -----------------------------------------------------------------------
     // Settings, DataStore & Engine Sync
     // -----------------------------------------------------------------------
+    fun dismissErrorCard(messageId: String) {
+        val curr = _uiState.value.activeProject
+        val nextMessages = curr.messages.filterNot { it.id == messageId }
+        if (nextMessages.size == curr.messages.size) return
+        val nextStatus = if (
+            curr.missionStatus == MissionStatus.FAILED &&
+            nextMessages.none { it.kind == MessageKind.ERROR_CARD } &&
+            curr.renderJobs.firstOrNull()?.status != CloudRunStatus.COMPLETED_FAILURE
+        ) {
+            when {
+                curr.planArtifact != null -> MissionStatus.NEEDS_REVIEW
+                curr.grillSession != null && !curr.grillSession.isAligned -> MissionStatus.GRILLING
+                else -> MissionStatus.IDLE
+            }
+        } else {
+            curr.missionStatus
+        }
+        saveAndUpdateProject(curr.copy(messages = nextMessages, missionStatus = nextStatus))
+    }
+
+    private fun clearMissingGeminiKeyErrorsAcrossProjects() {
+        val currentProjects = _uiState.value.projects
+        var anyChanged = false
+        val cleaned = currentProjects.map { proj ->
+            val updated = ProjectLifecycle.clearMissingGeminiKeyErrors(proj)
+            if (updated !== proj && updated != proj) {
+                anyChanged = true
+                projectStore.saveProject(updated)
+            }
+            updated
+        }
+        if (anyChanged) {
+            _uiState.update { it.copy(projects = cleaned) }
+        }
+    }
+
     fun saveEngineSettings(settings: CloudEngineSettings, showSavedSnackbar: Boolean = true) {
         _uiState.update { it.copy(engineSettings = settings) }
+        if (settings.geminiApiKey.isNotBlank()) {
+            clearMissingGeminiKeyErrorsAcrossProjects()
+        }
         viewModelScope.launch {
             settingsStore.saveEngineSettings(settings)
             maybeSyncEngineGeminiToAiConfig(settings)
@@ -1676,6 +1819,9 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             config.copy(hasExplicitProviderChoice = true)
         }
+        if (normalized.geminiApiKey.isNotBlank()) {
+            clearMissingGeminiKeyErrorsAcrossProjects()
+        }
         viewModelScope.launch {
             settingsStore.saveAiConfig(normalized)
             _uiState.update {
@@ -1690,6 +1836,9 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
     fun saveAndVerifyGitHubRepo(settings: CloudEngineSettings) {
         if (_uiState.value.isVerifyingRepo) return
         _uiState.update { it.copy(engineSettings = settings) }
+        if (settings.geminiApiKey.isNotBlank()) {
+            clearMissingGeminiKeyErrorsAcrossProjects()
+        }
         val gh = settings.toGitHubConfig()
         if (!gh.isConfigured()) {
             viewModelScope.launch {
@@ -1738,6 +1887,9 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
     fun saveAndBootstrapForgeEngine(settings: CloudEngineSettings) {
         if (_uiState.value.isBootstrappingRepo) return
         _uiState.update { it.copy(engineSettings = settings) }
+        if (settings.geminiApiKey.isNotBlank()) {
+            clearMissingGeminiKeyErrorsAcrossProjects()
+        }
         val gh = settings.toGitHubConfig()
         if (!gh.isConfigured()) {
             viewModelScope.launch {
@@ -1836,11 +1988,14 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
         val state = _uiState.value
         val gh = state.engineSettings.toGitHubConfig()
         if (!gh.isConfigured()) return
+        val missionId = state.activeProject.id
         viewModelScope.launch {
             showMessage("Downloading render artifact #$runId...")
-            val existingJob = state.activeProject.renderJobs.firstOrNull { it.runId == runId }
+            val existingJob = state.activeProject.renderJobs.firstOrNull {
+                it.runId == runId && it.projectId == missionId
+            }
             val jobId = existingJob?.jobId ?: "manual_$runId"
-            val dir = projectStore.getRenderDirectory(jobId)
+            val dir = projectStore.getRenderDirectory(missionId, runId, jobId)
             val res = gitHubClient.downloadRunArtifact(gh, runId, jobId, dir)
             if (res.isSuccess) {
                 val extracted = res.getOrThrow()
@@ -1852,11 +2007,12 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 val newJob = (existingJob ?: CloudRenderJob(
                     jobId = jobId,
-                    projectId = state.activeProject.id,
+                    projectId = missionId,
                     runId = runId,
                     status = CloudRunStatus.COMPLETED_SUCCESS,
                     currentStage = PipelineStage.DONE
                 )).copy(
+                    status = CloudRunStatus.COMPLETED_SUCCESS,
                     currentStage = PipelineStage.DONE,
                     localVideoPath = extracted.videoPath,
                     localFramePaths = extracted.framePaths,
@@ -1864,12 +2020,12 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
                     report = report,
                     updatedAtMs = System.currentTimeMillis()
                 )
-                val curr = state.activeProject
+                val curr = _uiState.value.projects.firstOrNull { it.id == missionId } ?: return@launch
                 val nextJobs = listOf(newJob) + curr.renderJobs.filterNot { it.jobId == newJob.jobId }
                 saveAndUpdateProject(
                     curr.copy(
                         renderJobs = nextJobs,
-                        activeVideoPath = extracted.videoPath ?: curr.activeVideoPath,
+                        activeVideoPath = extracted.videoPath,
                         missionStatus = MissionStatus.DONE
                     )
                 )
@@ -1901,7 +2057,7 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
 
     fun exportActiveVideoToGallery() {
         val proj = _uiState.value.activeProject
-        val path = proj.activeVideoPath ?: proj.renderJobs.firstOrNull()?.localVideoPath
+        val path = ProjectLifecycle.resolvedVideoPathForMission(proj)
         if (path.isNullOrBlank()) {
             showMessage("No rendered video file downloaded yet.")
             return
@@ -1914,7 +2070,7 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
 
     fun createShareVideoIntent(): Intent? {
         val proj = _uiState.value.activeProject
-        val path = proj.activeVideoPath ?: proj.renderJobs.firstOrNull()?.localVideoPath ?: return null
+        val path = ProjectLifecycle.resolvedVideoPathForMission(proj) ?: return null
         return MediaExporter.createShareIntent(getApplication(), path)
     }
 
@@ -1954,14 +2110,26 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun ensureMissionInitialized(project: ForgeProject, prompt: String): ForgeProject {
+    private fun ensureMissionInitialized(
+        project: ForgeProject,
+        prompt: String,
+        preserveExistingTopic: Boolean = true
+    ): ForgeProject {
         val clean = prompt.trim()
         var updated = project
         if (ProjectLifecycle.shouldAutoRenameStarter(updated) && clean.isNotBlank()) {
             updated = updated.copy(name = ProjectLifecycle.deriveProjectTitleFromPrompt(clean))
         }
-        if (clean.isNotBlank()) {
-            updated = updated.copy(lastPrompt = clean)
+        if (clean.isNotBlank() && !ProjectLifecycle.isGenericTopicPlaceholder(clean)) {
+            val resolvedOriginal = if (preserveExistingTopic && updated.originalTopic.isNotBlank()) {
+                updated.originalTopic
+            } else {
+                clean
+            }
+            updated = updated.copy(
+                originalTopic = resolvedOriginal,
+                lastPrompt = clean
+            )
         }
         return updated
     }

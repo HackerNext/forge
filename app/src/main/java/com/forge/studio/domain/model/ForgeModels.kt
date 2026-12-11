@@ -26,10 +26,10 @@ enum class RenderStack(
     val description: String
 ) {
     AUTO("auto", "Auto Stack", "Auto", "Lets Forge pick the best engine for the story"),
-    COMIC_2D("2d_comic", "2D Comic", "2D Comic", "Zelva 2D cel-shaded comic keyframes + zoompan"),
-    THREEJS_3D("3d_threejs", "3D Three.js", "3D Three.js", "Procedural Three.js 3D camera choreography"),
-    HYPERFRAMES("hyperframes", "HyperFrames", "HyperFrames", "Motion graphics & typographic Remotion frames"),
-    AI_GPU("ai_gpu", "AI GPU", "AI GPU", "Cloud GPU diffusion video synthesis (Kaggle / FLUX)")
+    COMIC_2D("comic-2d", "2D Comic", "2D Comic", "FLUX-2 Klein 2D cel-shaded comic keyframes + zoompan"),
+    THREEJS_3D("threejs-3d", "3D Three.js", "3D Three.js", "Procedural Three.js 3D camera choreography"),
+    HYPERFRAMES("hyperframes", "HyperFrames", "HyperFrames", "HTML + GSAP kinetic motion graphics frames"),
+    AI_GPU("i2v-gpu", "AI GPU", "AI GPU", "Cloud GPU image-to-video synthesis (Kaggle / FLUX)")
 }
 
 @Serializable
@@ -679,6 +679,9 @@ data class ForgeProject(
     val planArtifact: DirectorPlanArtifact? = null,
     val pendingPlanComments: List<PlanComment> = emptyList(),
     val grillSession: GrillSession? = null,
+    val originalTopic: String = "",
+    val grillHistory: List<GrillQaEntry> = emptyList(),
+    val grillAlignmentSummary: String = "",
     val ruleProposals: List<RuleProposal> = emptyList(),
     val forkedFromTitle: String? = null,
     val messages: List<AgentMessage> = emptyList(),
@@ -694,7 +697,16 @@ data class ForgeProject(
         var count = 0
         if (researchBrief != null) count++
         if (planArtifact != null) count++
-        if (!activeVideoPath.isNullOrBlank() || renderJobs.any { !it.localVideoPath.isNullOrBlank() }) count++
+        val hasMissionVideo = missionStatus != MissionStatus.FAILED &&
+            renderJobs.firstOrNull()?.status != CloudRunStatus.COMPLETED_FAILURE &&
+            renderJobs.any {
+                it.projectId == id &&
+                    it.status == CloudRunStatus.COMPLETED_SUCCESS &&
+                    !it.localVideoPath.isNullOrBlank()
+            }
+        if (hasMissionVideo || (renderJobs.isEmpty() && missionStatus == MissionStatus.DONE && !activeVideoPath.isNullOrBlank())) {
+            count++
+        }
         return count
     }
 }

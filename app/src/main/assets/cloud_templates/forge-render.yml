@@ -1,4 +1,6 @@
-name: Forge Motion-Comic Cloud Engine
+name: Forge Multi-Stack Cloud Engine
+
+run-name: "Forge ${{ inputs.stack_mode }} · ${{ inputs.job_id }}"
 
 on:
   workflow_dispatch:
@@ -57,8 +59,13 @@ on:
         required: false
         default: "45"
         type: string
+      aspect_ratio:
+        description: "Target aspect ratio (9:16 | 16:9 | 1:1)"
+        required: false
+        default: "9:16"
+        type: string
       stack_mode:
-        description: "Target rendering stack (auto | 2d_comic | 3d_threejs | hyperframes | ai_gpu)"
+        description: "Target rendering stack (auto | comic-2d | threejs-3d | hyperframes | i2v-gpu)"
         required: false
         default: "auto"
         type: string
@@ -78,14 +85,14 @@ on:
         default: "gemini-4-hydrogen"
         type: string
       plan_summary:
-        description: "Compact locked Plan Artifact & active /learn rules summary"
+        description: "Compact locked Plan Artifact, /grill-me brief & active /learn rules"
         required: false
         default: ""
         type: string
 
 jobs:
   render:
-    name: Forge Motion-Comic Pipeline
+    name: Forge Multi-Stack Pipeline
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -96,18 +103,33 @@ jobs:
       FORGE_STACK_MODE: ${{ inputs.stack_mode }}
       FORGE_EXECUTION_MODE: ${{ inputs.execution_mode }}
       FORGE_REFERENCE_URL: ${{ inputs.reference_url }}
+      FORGE_ASPECT_RATIO: ${{ inputs.aspect_ratio }}
       GEMINI_MODEL: ${{ inputs.model_id }}
       FORGE_PLAN_SUMMARY: ${{ inputs.plan_summary }}
+      FORGE_CODEC: ${{ inputs.codec }}
+      FORGE_CRF: ${{ inputs.crf }}
       FORGE_FPS: ${{ inputs.fps }}
       FORGE_WIDTH: ${{ inputs.width }}
       FORGE_HEIGHT: ${{ inputs.height }}
       INPUT_PROMPT: ${{ inputs.prompt }}
       INPUT_DURATION_SEC: ${{ inputs.duration_sec }}
       FORGE_DURATION_SEC: ${{ inputs.duration_sec }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+      KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Clean stale render outputs
+        run: |
+          rm -f output.mp4 captions.ass bgm.mp3 visuals.mp4
+          rm -rf work/qa_frames work/hyperframes_project work/kaggle_clips work/kaggle_i2v_kernel
+          rm -f work/beat_*.jpg work/beat_*.mp4 work/beat_*.wav work/beat_*.mp3 work/character_sheet.jpg
+          rm -f work/reference_blueprint.json work/storyboard.json work/render_report.json work/qa_report.json work/probe.json work/diagnostics.json
 
       - name: Setup Python 3.11
         uses: actions/setup-python@v5
@@ -119,25 +141,42 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ffmpeg
           python3 -m pip install --upgrade pip
-          pip install "edge-tts>=7.0.0" requests
+          pip install -r requirements.txt || pip install "edge-tts>=7.0.0" "requests>=2.32.3" "kokoro-onnx>=0.4.0" "soundfile>=0.12.1" || pip install "edge-tts>=7.0.0" "requests>=2.32.3"
 
-      - name: "Step 1: Storyboard & Character Bible"
-        env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-        run: python3 forge_agent.py --stage plan --workspace-dir "${{ inputs.workspace_dir }}"
+      - name: Cache Kokoro-ONNX models
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/forge/kokoro
+          key: kokoro-onnx-models-v1
 
-      - name: "Step 2: Voice & Zelva Subtitles"
+      - name: "Step 0: Reference Blueprint"
+        run: python3 forge_agent.py --stage blueprint --workspace-dir "${{ inputs.workspace_dir }}"
+
+      - name: "Step 1: Planning & Shot Director"
+        id: plan
+        run: python3 forge_agent.py --stage plan --workspace-dir "${{ inputs.workspace_dir }}" --stack "${{ inputs.stack_mode }}" --width "${{ inputs.width }}" --height "${{ inputs.height }}"
+
+      - name: "Step 2: Voice, Openverse Foley SFX & Captions"
         run: python3 forge_agent.py --stage audio --workspace-dir "${{ inputs.workspace_dir }}" --width "${{ inputs.width }}" --height "${{ inputs.height }}" --fps "${{ inputs.fps }}"
 
-      - name: "Step 3: Cloudflare FLUX Keyframe Assets"
-        env:
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-        run: python3 forge_agent.py --stage images --workspace-dir "${{ inputs.workspace_dir }}"
+      - name: Setup Node 22 (HyperFrames / Three.js)
+        if: ${{ inputs.stack_mode == 'hyperframes' || inputs.stack_mode == 'threejs-3d' || steps.plan.outputs.resolved_stack == 'hyperframes' || steps.plan.outputs.resolved_stack == 'threejs-3d' }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
 
-      - name: "Step 4: FFmpeg Motion-Comic Assembly"
-        run: python3 forge_agent.py --stage assemble --workspace-dir "${{ inputs.workspace_dir }}" --crf "${{ inputs.crf }}" --width "${{ inputs.width }}" --height "${{ inputs.height }}" --fps "${{ inputs.fps }}"
+      - name: Install HyperFrames & Chromium Runtime
+        if: ${{ inputs.stack_mode == 'hyperframes' || inputs.stack_mode == 'threejs-3d' || steps.plan.outputs.resolved_stack == 'hyperframes' || steps.plan.outputs.resolved_stack == 'threejs-3d' }}
+        run: |
+          npm install -g hyperframes gsap three@0.160.1
+          npx --yes playwright install chromium --with-deps || true
+          echo "FORGE_NODE_GLOBAL_ROOT=$(npm root -g)" >> "$GITHUB_ENV"
+
+      - name: "Step 3: Multi-Stack Visual Render (Assets & Codegen)"
+        run: python3 forge_agent.py --stage render --workspace-dir "${{ inputs.workspace_dir }}" --stack "${{ steps.plan.outputs.resolved_stack || inputs.stack_mode }}" --width "${{ inputs.width }}" --height "${{ inputs.height }}" --fps "${{ inputs.fps }}"
+
+      - name: "Step 4: FFmpeg Master Assembly & Visual QA"
+        run: python3 forge_agent.py --stage assemble --workspace-dir "${{ inputs.workspace_dir }}" --stack "${{ steps.plan.outputs.resolved_stack || inputs.stack_mode }}" --crf "${{ inputs.crf }}" --width "${{ inputs.width }}" --height "${{ inputs.height }}" --fps "${{ inputs.fps }}"
 
       - name: Upload Final Render Artifacts
         if: always()
@@ -148,12 +187,16 @@ jobs:
             output.mp4
             captions.ass
             bgm.mp3
+            work/reference_blueprint.json
             work/storyboard.json
             work/captions_words.json
             work/qa_report.json
             work/probe.json
             work/render_report.json
             work/diagnostics.json
+            work/character_sheet.jpg
             work/beat_*.jpg
             work/qa_frames/*.png
+            work/hyperframes_project/index.html
+            work/hyperframes_project/visuals.mp4
           if-no-files-found: warn

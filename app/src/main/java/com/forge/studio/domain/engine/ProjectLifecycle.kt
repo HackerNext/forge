@@ -3,8 +3,12 @@ package com.forge.studio.domain.engine
 import com.forge.studio.data.templates.CloudEngineTemplates
 import com.forge.studio.domain.model.AgentMessage
 import com.forge.studio.domain.model.AgentPhase
+import com.forge.studio.domain.model.CloudRenderJob
 import com.forge.studio.domain.model.CloudRunStatus
 import com.forge.studio.domain.model.ForgeProject
+import com.forge.studio.domain.model.GrillQaEntry
+import com.forge.studio.domain.model.LearnedRule
+import com.forge.studio.domain.model.MessageKind
 import com.forge.studio.domain.model.MessageRole
 import com.forge.studio.domain.model.MissionStatus
 import com.forge.studio.domain.model.RenderStack
@@ -32,10 +36,186 @@ data class DeleteProjectOutcome(
 object ProjectLifecycle {
 
     private val STARTER_NAMES = setOf("Forge Launch Reel", "Untitled Video", "New Reel", "New Mission")
+    private val GENERIC_PLACEHOLDER_TOPICS = setOf(
+        "short-form vertical video story",
+        "new mission",
+        "forge launch reel",
+        "new reel",
+        "untitled video",
+        "apply the pending inline beat comments."
+    )
+
+    fun isMissingGeminiKeyErrorCard(message: AgentMessage): Boolean {
+        if (message.kind != MessageKind.ERROR_CARD) return false
+        if (message.errorTitle.equals("Gemini API key needed", ignoreCase = true)) return true
+        val lower = message.content.lowercase()
+        return lower.contains("add your gemini api key") ||
+            lower.contains("gemini api key is missing")
+    }
+
+    fun clearMissingGeminiKeyErrors(project: ForgeProject): ForgeProject {
+        val filtered = project.messages.filterNot { isMissingGeminiKeyErrorCard(it) }
+        if (filtered.size == project.messages.size) return project
+        val nextStatus = if (
+            project.missionStatus == MissionStatus.FAILED &&
+            filtered.none { it.kind == MessageKind.ERROR_CARD } &&
+            project.renderJobs.firstOrNull()?.status != CloudRunStatus.COMPLETED_FAILURE
+        ) {
+            when {
+                project.planArtifact != null -> MissionStatus.NEEDS_REVIEW
+                project.grillSession != null && !project.grillSession.isAligned -> MissionStatus.GRILLING
+                else -> MissionStatus.IDLE
+            }
+        } else {
+            project.missionStatus
+        }
+        return project.copy(messages = filtered, missionStatus = nextStatus)
+    }
+
+    fun isGenericTopicPlaceholder(raw: String): Boolean {
+        val clean = raw.trim()
+        if (clean.isBlank()) return true
+        val lower = clean.lowercase()
+        return lower in GENERIC_PLACEHOLDER_TOPICS || isRefinementInstruction(clean)
+    }
+
+    fun isRefinementInstruction(raw: String): Boolean {
+        val lower = raw.trim().lowercase()
+        return lower == "apply the pending inline beat comments." ||
+            lower.startsWith("use opening hook:") ||
+            lower.startsWith("apply the pending inline")
+    }
+
+    fun resolveMissionTopic(project: ForgeProject, explicitInput: String = ""): String {
+        val candidates = listOf(
+            explicitInput.trim(),
+            project.grillSession?.topic.orEmpty().trim(),
+            project.originalTopic.trim(),
+            project.researchBrief?.topic.orEmpty().trim(),
+            project.lastPrompt.trim(),
+            project.name.trim()
+        )
+        return candidates.firstOrNull { !isGenericTopicPlaceholder(it) }.orEmpty()
+    }
+
+    fun resolveEffectiveGrillHistory(project: ForgeProject): List<GrillQaEntry> {
+        val sessionHistory = project.grillSession?.history.orEmpty()
+        return if (sessionHistory.isNotEmpty()) sessionHistory else project.grillHistory
+    }
+
+    fun buildCombinedGrillBrief(
+        topic: String,
+        history: List<GrillQaEntry>,
+        alignmentSummary: String = ""
+    ): String {
+        val cleanTopic = topic.trim()
+        val answered = history.filter { !it.skipped && it.answer.isNotBlank() }
+        return buildString {
+            if (cleanTopic.isNotBlank()) {
+                append("Topic: ").append(cleanTopic)
+            }
+            if (answered.isNotEmpty()) {
+                if (isNotEmpty()) append("\n\n")
+                append("Creative Direction (/grill-me Q&A):")
+                answered.forEach { entry ->
+                    append("\n- ").append(entry.category.ifBlank { "Decision" })
+                    if (entry.question.isNotBlank()) {
+                        append(" (").append(entry.question.trim()).append(")")
+                    }
+                    append(": ").append(entry.answer.trim())
+                }
+            }
+            if (alignmentSummary.isNotBlank()) {
+                if (isNotEmpty()) append("\n")
+                append("Alignment Summary: ").append(alignmentSummary.trim())
+            }
+        }.trim()
+    }
+
+    fun buildCloudPlanSummary(
+        project: ForgeProject,
+        activeRules: List<LearnedRule>,
+        explicitTopic: String = "",
+        maxChars: Int = 3500
+    ): String {
+        val exactTopic = resolveMissionTopic(project, explicitTopic)
+        val grillHistory = resolveEffectiveGrillHistory(project)
+        val alignment = project.grillSession?.alignmentSummary?.ifBlank { null }
+            ?: project.grillAlignmentSummary
+        val grillBrief = buildCombinedGrillBrief(exactTopic, grillHistory, alignment)
+        val planSummary = project.planArtifact?.toCompactSummary(activeRules)
+            ?: buildString {
+                val enabledRules = activeRules.filter { it.enabled }
+                if (enabledRules.isNotEmpty()) {
+                    appendLine("Active Rules: " + enabledRules.joinToString(" | ") { it.ruleText.take(100) })
+                }
+            }.trim()
+
+        return buildString {
+            if (grillBrief.isNotBlank()) {
+                append(grillBrief)
+            } else if (exactTopic.isNotBlank()) {
+                append("Topic: ").append(exactTopic)
+            }
+            if (planSummary.isNotBlank()) {
+                if (isNotEmpty()) append("\n\n")
+                append(planSummary)
+            }
+        }.trim().take(maxChars)
+    }
+
+    fun buildCloudDispatchPrompt(
+        project: ForgeProject,
+        explicitTopic: String = "",
+        planSummary: String = "",
+        maxChars: Int = 3500
+    ): String {
+        val exactTopic = resolveMissionTopic(project, explicitTopic)
+        val grillHistory = resolveEffectiveGrillHistory(project)
+        val alignment = project.grillSession?.alignmentSummary?.ifBlank { null }
+            ?: project.grillAlignmentSummary
+        val grillBrief = buildCombinedGrillBrief(exactTopic, grillHistory, alignment)
+        val head = grillBrief.ifBlank { exactTopic }.ifBlank { project.name }
+        return buildString {
+            append(head)
+            val planBody = project.planArtifact?.toCompactSummary(emptyList()).orEmpty()
+            if (planBody.isNotBlank()) {
+                append("\n\n=== LOCKED PLAN ===\n")
+                append(planBody)
+            } else if (planSummary.isNotBlank() && !head.contains(planSummary)) {
+                append("\n\n=== PLAN & RULES ===\n")
+                append(planSummary)
+            }
+        }.trim().take(maxChars)
+    }
+
+    fun resolvedSuccessfulJobForMission(project: ForgeProject): CloudRenderJob? {
+        if (project.missionStatus == MissionStatus.FAILED) return null
+        val latest = project.renderJobs.firstOrNull()
+        if (latest != null && (latest.status == CloudRunStatus.COMPLETED_FAILURE || latest.status == CloudRunStatus.CANCELLED)) {
+            return null
+        }
+        return project.renderJobs.firstOrNull {
+            it.projectId == project.id &&
+                it.status == CloudRunStatus.COMPLETED_SUCCESS &&
+                !it.localVideoPath.isNullOrBlank() &&
+                File(it.localVideoPath).exists()
+        }
+    }
+
+    fun resolvedVideoPathForMission(project: ForgeProject): String? {
+        if (project.missionStatus == MissionStatus.FAILED) return null
+        val matchedJob = resolvedSuccessfulJobForMission(project)
+        if (matchedJob != null) return matchedJob.localVideoPath
+        if (project.renderJobs.isEmpty() && project.missionStatus == MissionStatus.DONE) {
+            return project.activeVideoPath?.takeIf { File(it).exists() }
+        }
+        return null
+    }
 
     fun isReelCompletedOrFailed(project: ForgeProject, agentPhase: AgentPhase): Boolean {
         if (agentPhase == AgentPhase.COMPLETED || agentPhase == AgentPhase.ERROR) return true
-        if (!project.activeVideoPath.isNullOrBlank()) return true
+        if (resolvedVideoPathForMission(project) != null) return true
         val latestStatus = project.renderJobs.firstOrNull()?.status
         return latestStatus == CloudRunStatus.COMPLETED_SUCCESS ||
             latestStatus == CloudRunStatus.COMPLETED_FAILURE ||
@@ -45,11 +225,9 @@ object ProjectLifecycle {
     fun deriveAgentPhaseForProject(project: ForgeProject): Pair<AgentPhase, String> {
         val latestJob = project.renderJobs.firstOrNull()
         return when {
-            latestJob?.status == CloudRunStatus.COMPLETED_SUCCESS || !project.activeVideoPath.isNullOrBlank() ->
-                AgentPhase.COMPLETED to "Reel ready"
-            latestJob?.status == CloudRunStatus.COMPLETED_FAILURE ->
+            latestJob?.status == CloudRunStatus.COMPLETED_FAILURE || project.missionStatus == MissionStatus.FAILED ->
                 AgentPhase.ERROR to (
-                    latestJob.diagnosticsMessage
+                    latestJob?.diagnosticsMessage
                         ?.lineSequence()
                         ?.firstOrNull { it.isNotBlank() }
                         ?.take(90)
@@ -57,6 +235,8 @@ object ProjectLifecycle {
                     )
             latestJob?.status == CloudRunStatus.CANCELLED ->
                 AgentPhase.ERROR to "Render cancelled"
+            latestJob?.status == CloudRunStatus.COMPLETED_SUCCESS || resolvedVideoPathForMission(project) != null ->
+                AgentPhase.COMPLETED to "Reel ready"
             else -> AgentPhase.IDLE to "Ready"
         }
     }
@@ -73,9 +253,9 @@ object ProjectLifecycle {
             isActiveMission && agentPhase == AgentPhase.RENDERING_CLOUD -> MissionStatus.RENDERING
             isActiveMission && project.grillSession != null && !project.grillSession.isAligned -> MissionStatus.GRILLING
             latestJob?.status == CloudRunStatus.IN_PROGRESS || latestJob?.status == CloudRunStatus.QUEUED -> MissionStatus.RENDERING
-            !project.activeVideoPath.isNullOrBlank() || latestJob?.status == CloudRunStatus.COMPLETED_SUCCESS -> MissionStatus.DONE
             latestJob?.status == CloudRunStatus.COMPLETED_FAILURE || latestJob?.status == CloudRunStatus.CANCELLED -> MissionStatus.FAILED
             isActiveMission && agentPhase == AgentPhase.ERROR -> MissionStatus.FAILED
+            resolvedVideoPathForMission(project) != null || latestJob?.status == CloudRunStatus.COMPLETED_SUCCESS -> MissionStatus.DONE
             project.planArtifact != null && !project.planArtifact.isLocked -> MissionStatus.NEEDS_REVIEW
             project.grillSession != null && !project.grillSession.isAligned -> MissionStatus.GRILLING
             else -> project.missionStatus
@@ -161,6 +341,9 @@ object ProjectLifecycle {
             source.grillSession != null && !source.grillSession.isAligned -> MissionStatus.GRILLING
             else -> MissionStatus.IDLE
         }
+        val inheritedMessages = source.messages
+            .filterNot { it.kind == MessageKind.VIDEO_ARTIFACT }
+            .map { it.copy(id = UUID.randomUUID().toString().take(10)) }
 
         return source.copy(
             id = UUID.randomUUID().toString().take(8),
@@ -170,9 +353,13 @@ object ProjectLifecycle {
             researchBrief = clonedResearch,
             planArtifact = clonedPlan,
             grillSession = source.grillSession,
+            originalTopic = resolveMissionTopic(source),
+            grillHistory = resolveEffectiveGrillHistory(source),
+            grillAlignmentSummary = source.grillSession?.alignmentSummary?.ifBlank { null }
+                ?: source.grillAlignmentSummary,
             pendingPlanComments = source.pendingPlanComments,
             forkedFromTitle = source.name,
-            messages = source.messages + forkEvent,
+            messages = inheritedMessages + forkEvent,
             renderJobs = emptyList(),
             activeVideoPath = null,
             updatedAtMs = System.currentTimeMillis()
@@ -254,7 +441,7 @@ object ProjectLifecycle {
 
         val renderItems = mutableListOf<ProjectFileItem>()
         val seenRenderPaths = mutableSetOf<String>()
-        val videoPath = project.activeVideoPath ?: project.renderJobs.firstOrNull()?.localVideoPath
+        val videoPath = resolvedVideoPathForMission(project)
         if (!videoPath.isNullOrBlank()) {
             val file = File(videoPath)
             seenRenderPaths += videoPath

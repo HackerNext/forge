@@ -14,6 +14,9 @@ import java.util.UUID
 
 interface RenderStorage {
     fun getRenderDirectory(jobId: String): File
+
+    fun getRenderDirectory(missionId: String, runId: Long?, jobId: String): File =
+        getRenderDirectory(jobId)
 }
 
 class ProjectStore(private val context: Context) : RenderStorage {
@@ -58,9 +61,16 @@ class ProjectStore(private val context: Context) : RenderStorage {
 
     fun deleteProject(project: ForgeProject) {
         deleteProject(project.id)
+        File(rendersDir, "mission_${sanitizePathSegment(project.id)}").deleteRecursively()
         val rendersCanonical = runCatching { rendersDir.canonicalFile }.getOrNull()
         project.renderJobs.forEach { job ->
-            File(rendersDir, job.jobId).deleteRecursively()
+            File(rendersDir, sanitizePathSegment(job.jobId)).deleteRecursively()
+            job.localVideoPath?.let { videoPath ->
+                val parent = runCatching { File(videoPath).parentFile?.canonicalFile }.getOrNull()
+                if (parent != null && rendersCanonical != null && parent.canonicalPath.startsWith(rendersCanonical.canonicalPath)) {
+                    parent.deleteRecursively()
+                }
+            }
         }
         project.activeVideoPath?.let { videoPath ->
             val parent = runCatching { File(videoPath).parentFile?.canonicalFile }.getOrNull()
@@ -71,8 +81,19 @@ class ProjectStore(private val context: Context) : RenderStorage {
     }
 
     override fun getRenderDirectory(jobId: String): File {
-        return File(rendersDir, jobId).apply { mkdirs() }
+        return File(rendersDir, sanitizePathSegment(jobId)).apply { mkdirs() }
     }
+
+    override fun getRenderDirectory(missionId: String, runId: Long?, jobId: String): File {
+        val safeMission = sanitizePathSegment(missionId).ifBlank { "default" }
+        val runPart = runId?.let { "run_$it" } ?: "run_pending"
+        val safeJob = sanitizePathSegment(jobId).ifBlank { "job" }
+        val missionDir = File(rendersDir, "mission_$safeMission")
+        return File(missionDir, "${runPart}_$safeJob").apply { mkdirs() }
+    }
+
+    private fun sanitizePathSegment(raw: String): String =
+        raw.trim().replace(Regex("[^A-Za-z0-9._-]"), "_")
 
     fun importAttachment(projectId: String, uri: Uri): MediaAttachment? {
         val resolver = context.contentResolver

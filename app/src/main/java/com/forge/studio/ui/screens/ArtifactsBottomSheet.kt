@@ -64,6 +64,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import com.forge.studio.domain.engine.ProjectLifecycle
 import com.forge.studio.domain.model.DirectorPlanArtifact
 import com.forge.studio.domain.model.PlanBeat
 import com.forge.studio.domain.model.PlanComment
@@ -144,7 +145,7 @@ fun ArtifactsBottomSheet(
                     val countSuffix = when (tab) {
                         ArtifactTab.PLAN -> project.planArtifact?.let { " (${it.beats.size})" }.orEmpty()
                         ArtifactTab.RESEARCH -> project.researchBrief?.let { " (${it.facts.size})" }.orEmpty()
-                        ArtifactTab.VIDEO -> if (!project.activeVideoPath.isNullOrBlank()) " · 1" else ""
+                        ArtifactTab.VIDEO -> if (ProjectLifecycle.resolvedVideoPathForMission(project) != null) " · 1" else ""
                         ArtifactTab.WORKSPACE -> ""
                     }
                     ElasticClayChip(
@@ -760,8 +761,9 @@ private fun VideoArtifactSheetContent(
     val palette = ForgeTheme.palette
     val context = LocalContext.current
     val project = uiState.activeProject
-    val latestJob = project.renderJobs.firstOrNull()
-    val videoPath = project.activeVideoPath ?: latestJob?.localVideoPath
+    val latestJob = ProjectLifecycle.resolvedSuccessfulJobForMission(project)
+        ?: project.renderJobs.firstOrNull { it.projectId == project.id }
+    val videoPath = ProjectLifecycle.resolvedVideoPathForMission(project)
     val validFile = videoPath?.let(::File)?.takeIf { it.exists() }
     var showForkMenu by remember { mutableStateOf(false) }
 

@@ -56,12 +56,15 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.forge.studio.domain.engine.ProjectLifecycle
 import com.forge.studio.domain.engine.SlashCommandKind
 import com.forge.studio.domain.model.AgentMessage
+import com.forge.studio.domain.model.CloudRunStatus
 import com.forge.studio.domain.model.DirectorGeminiModel
 import com.forge.studio.domain.model.ForgeProject
 import com.forge.studio.domain.model.MessageKind
 import com.forge.studio.domain.model.MessageRole
+import com.forge.studio.domain.model.MissionStatus
 import com.forge.studio.domain.model.ProposalStatus
 import com.forge.studio.ui.ArtifactTab
 import com.forge.studio.ui.ForgeDestination
@@ -98,16 +101,26 @@ fun MissionThreadScreen(
         uris.forEach { uri -> viewModel.importAttachment(uri) }
     }
 
-    LaunchedEffect(project.messages.size) {
-        if (project.messages.isNotEmpty()) {
-            listState.animateScrollToItem(project.messages.lastIndex)
+    val hasGeminiKey = uiState.engineSettings.geminiApiKey.isNotBlank() ||
+        uiState.aiConfig.geminiApiKey.isNotBlank()
+    val visibleMessages = remember(project.messages, hasGeminiKey) {
+        if (hasGeminiKey) {
+            project.messages.filterNot { ProjectLifecycle.isMissingGeminiKeyErrorCard(it) }
+        } else {
+            project.messages
         }
     }
 
-    val isEmptyThread = project.messages.isEmpty() &&
+    LaunchedEffect(visibleMessages.size) {
+        if (visibleMessages.isNotEmpty()) {
+            listState.animateScrollToItem(visibleMessages.lastIndex)
+        }
+    }
+
+    val isEmptyThread = visibleMessages.isEmpty() &&
         project.researchBrief == null &&
         project.planArtifact == null &&
-        project.activeVideoPath.isNullOrBlank() &&
+        ProjectLifecycle.resolvedVideoPathForMission(project) == null &&
         !uiState.isDispatchingRender &&
         !uiState.isLocalWorkflowRunning
 
@@ -155,7 +168,7 @@ fun MissionThreadScreen(
                     }
                 }
 
-                items(project.messages, key = { it.id }) { msg ->
+                items(visibleMessages, key = { "${project.id}_${it.id}" }) { msg ->
                     TimelineItemView(
                         message = msg,
                         project = project,
@@ -418,7 +431,8 @@ private fun TimelineItemView(
                 title = message.errorTitle,
                 message = message.content,
                 suggestion = message.errorSuggestion,
-                onOpenSettings = { viewModel.openDestination(ForgeDestination.SETTINGS) }
+                onOpenSettings = { viewModel.openDestination(ForgeDestination.SETTINGS) },
+                onDismiss = { viewModel.dismissErrorCard(message.id) }
             )
         }
 
@@ -459,18 +473,27 @@ private fun TimelineItemView(
 
         MessageKind.VIDEO_ARTIFACT -> {
             val matchingJob = message.runId?.let { id ->
-                project.renderJobs.firstOrNull { it.runId == id }
-            } ?: project.renderJobs.firstOrNull()
-            VideoArtifactTimelineCard(
-                videoPath = matchingJob?.localVideoPath ?: project.activeVideoPath,
-                aspectRatio = project.aspectRatio,
-                latestJob = matchingJob,
-                currentStack = project.renderStack,
-                onSaveToGallery = { viewModel.exportActiveVideoToGallery() },
-                onShare = onShareVideo,
-                onForkToStack = { stack -> viewModel.forkMission(targetStack = stack) },
-                onOpenArtifactsSheet = { viewModel.openArtifactsSheet(ArtifactTab.VIDEO) }
-            )
+                project.renderJobs.firstOrNull {
+                    it.runId == id &&
+                        it.projectId == project.id &&
+                        it.status == CloudRunStatus.COMPLETED_SUCCESS
+                }
+            }
+            val scopedVideoPath = matchingJob?.localVideoPath?.takeIf {
+                project.missionStatus != MissionStatus.FAILED && java.io.File(it).exists()
+            }
+            if (matchingJob != null && scopedVideoPath != null) {
+                VideoArtifactTimelineCard(
+                    videoPath = scopedVideoPath,
+                    aspectRatio = project.aspectRatio,
+                    latestJob = matchingJob,
+                    currentStack = project.renderStack,
+                    onSaveToGallery = { viewModel.exportActiveVideoToGallery() },
+                    onShare = onShareVideo,
+                    onForkToStack = { stack -> viewModel.forkMission(targetStack = stack) },
+                    onOpenArtifactsSheet = { viewModel.openArtifactsSheet(ArtifactTab.VIDEO) }
+                )
+            }
         }
 
         MessageKind.TEXT -> {

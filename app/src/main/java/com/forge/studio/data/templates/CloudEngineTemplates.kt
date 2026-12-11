@@ -1,6 +1,7 @@
 package com.forge.studio.data.templates
 
 import android.content.Context
+import com.forge.studio.domain.engine.ProjectLifecycle
 import com.forge.studio.domain.model.AgentMessage
 import com.forge.studio.domain.model.AgentSkillPack
 import com.forge.studio.domain.model.BrandKit
@@ -158,7 +159,8 @@ object CloudEngineTemplates {
 
         val activeRules = learnedRules.filter { it.enabled }
         val activeSkillSlugs = enabledSkills.filter { it.enabled }.map { it.slug }
-        val planSummary = planArtifact?.toCompactSummary(activeRules).orEmpty()
+        val planSummary = ProjectLifecycle.buildCloudPlanSummary(project, activeRules, topic)
+        val exactTopic = ProjectLifecycle.resolveMissionTopic(project, topic).ifBlank { topic }
 
         val jobSpecJson = prettyJson.encodeToString(
             buildJsonObject {
@@ -169,9 +171,10 @@ object CloudEngineTemplates {
                 put("reference_url", project.referenceUrl.trim())
                 put("model_id", project.selectedGeminiModelId)
                 put("prompt", topic)
-                put("topic", topic)
+                put("topic", exactTopic)
                 put("title", project.name)
                 put("aspectRatio", project.aspectRatio.label)
+                put("aspect_ratio", project.aspectRatio.label)
                 put("width", project.aspectRatio.width)
                 put("height", project.aspectRatio.height)
                 put("fps", project.fps)
@@ -305,10 +308,15 @@ object CloudEngineTemplates {
             buildJsonObject {
                 put("job_id", jobId)
                 put("mode", directorMode.cliMode)
+                put("stack_mode", "auto")
+                put("execution_mode", "review")
+                put("reference_url", "")
+                put("model_id", "gemini-4-hydrogen")
                 put("prompt", topic)
                 put("topic", topic)
                 put("title", resolvedTitle)
                 put("aspectRatio", aspectRatioLabel)
+                put("aspect_ratio", aspectRatioLabel)
                 put("width", width)
                 put("height", height)
                 put("fps", fps)

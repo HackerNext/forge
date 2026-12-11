@@ -14,6 +14,8 @@ import com.forge.studio.domain.model.CloudEngineSettings
 import com.forge.studio.domain.model.LearnedRule
 import com.forge.studio.domain.model.LlmProvider
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.encodeToString
@@ -61,6 +63,10 @@ class SettingsDataStore(private val context: Context) {
         if (raw.isNullOrBlank()) emptyList()
         else runCatching { json.decodeFromString<List<LearnedRule>>(raw) }.getOrDefault(emptyList())
     }
+
+    val hasGeminiApiKeyFlow: Flow<Boolean> = combine(engineSettingsFlow, aiConfigFlow) { engine, ai ->
+        engine.geminiApiKey.isNotBlank() || ai.geminiApiKey.isNotBlank()
+    }.distinctUntilChanged()
 
     suspend fun loadEngineSettings(): CloudEngineSettings = engineSettingsFlow.first()
 

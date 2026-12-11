@@ -1,6 +1,7 @@
 package com.forge.studio.data.remote.llm
 
 import com.forge.studio.data.remote.NetworkModule
+import com.forge.studio.domain.engine.ProjectLifecycle
 import com.forge.studio.domain.model.DirectorPlanArtifact
 import com.forge.studio.domain.model.ForgeProject
 import com.forge.studio.domain.model.GrillOption
@@ -334,9 +335,10 @@ Return ONLY valid JSON matching this schema:
                 }
             }.orEmpty()
 
-            val grillSection = project.grillSession?.history
-                ?.filter { !it.skipped }
-                ?.takeIf { it.isNotEmpty() }
+            val effectiveGrillHistory = ProjectLifecycle.resolveEffectiveGrillHistory(project)
+            val answeredGrill = effectiveGrillHistory.filter { !it.skipped && it.answer.isNotBlank() }
+            val grillSection = answeredGrill
+                .takeIf { it.isNotEmpty() }
                 ?.joinToString("\n") { "- ${it.category}: ${it.answer}" }
                 ?.let { "Creative Alignment Q&A:\n$it" }
                 .orEmpty()
@@ -354,12 +356,18 @@ Return ONLY valid JSON matching this schema:
             }
 
             val refLine = if (project.referenceUrl.isNotBlank()) "\nReference URL: ${project.referenceUrl}" else ""
-            val topic = instructions.ifBlank { project.lastPrompt }.ifBlank { project.name }
+            val originalTopic = ProjectLifecycle.resolveMissionTopic(
+                project,
+                if (ProjectLifecycle.isRefinementInstruction(instructions)) "" else instructions
+            ).ifBlank { project.name }
+            val extraDirection = instructions.trim().takeIf {
+                it.isNotBlank() && it != originalTopic
+            }?.let { "\nAdditional Direction:\n$it" }.orEmpty()
 
             val prompt = """
 You are an elite Video Director & Showrunner creating a production Plan Artifact for Forge (${project.aspectRatio.label}, ${project.durationSec}s target, Stack: ${project.renderStack.label}).
 
-Mission / Request: $topic$refLine
+Exact User Topic: $originalTopic$refLine$extraDirection
 $rulesBlock
 $researchSection
 $grillSection
@@ -367,10 +375,11 @@ $existingSection
 $commentsSection
 
 REQUIREMENTS:
-1. Author a cohesive `characters` Character Bible with concrete visual traits (build, hair, wardrobe, lighting, voice tone).
-2. Author 10 to 18 crisp shot-by-shot `beats` (each 2.0–3.5s, spoken line 5–12 words, clean spoken prose without stage tags).
-3. Include specific Shot Director framing (`shotFraming`: e.g. "Low-angle wide", "Dutch tilt close-up", "Over-the-shoulder"), `cameraMotion` (`zoom_in`, `zoom_out`, `pan_left`, `pan_right`, `impact_shake`), and `sfxCue` (`impact`, `whoosh`, `heartbeat`, `none`).
-4. Respect every inline Beat Comment and every active learned rule strictly.
+1. Stay 100% faithful to the Exact User Topic ("$originalTopic") and every Creative Alignment Q&A decision above.
+2. Author a cohesive `characters` Character Bible with concrete visual traits (build, hair, wardrobe, lighting, voice tone).
+3. Author 10 to 18 crisp shot-by-shot `beats` (each 2.0–3.5s, spoken line 5–12 words, clean spoken prose without stage tags).
+4. Include specific Shot Director framing (`shotFraming`: vary dynamically across `wide`, `over_the_shoulder`, `low_angle`, `profile`, `close_up`, `hands_detail` — never repeat front-facing mugshots), `cameraMotion` (`zoom_in`, `zoom_out`, `pan_left`, `pan_right`, `impact_shake`), and `sfxCue` (`impact`, `whoosh`, `heartbeat`, `none`).
+5. Respect every inline Beat Comment and every active learned rule strictly.
 
 Return ONLY valid JSON matching this schema:
 {

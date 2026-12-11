@@ -299,6 +299,7 @@ class VideoAgentOrchestrator(
         jobId: String,
         topic: String,
         dispatchExtras: Map<String, String> = emptyMap(),
+        allKnownRunIds: Set<Long> = emptySet(),
         onProjectUpdated: (ForgeProject) -> Unit,
         onStatus: (String) -> Unit
     ): Result<ForgeProject> = runCatching {
@@ -321,6 +322,7 @@ class VideoAgentOrchestrator(
             presetJobId = jobId,
             topic = topic,
             dispatchExtras = dispatchExtras,
+            allKnownRunIds = allKnownRunIds,
             onProjectUpdated = {
                 current = it
                 onProjectUpdated(it)
@@ -329,8 +331,8 @@ class VideoAgentOrchestrator(
         )
         current = outcome.first
         val job = outcome.second
-        if (job.status == CloudRunStatus.COMPLETED_FAILURE) {
-            error(job.diagnosticsMessage ?: "Cloud pipeline failed. Inspect run logs.")
+        if (job.status == CloudRunStatus.COMPLETED_FAILURE || job.status == CloudRunStatus.CANCELLED) {
+            error(job.diagnosticsMessage ?: "Cloud pipeline failed (${job.status}). Inspect run logs.")
         }
         current
     }
@@ -834,6 +836,7 @@ class VideoAgentOrchestrator(
         presetJobId: String? = null,
         topic: String = "",
         dispatchExtras: Map<String, String> = emptyMap(),
+        allKnownRunIds: Set<Long> = emptySet(),
         onProjectUpdated: (ForgeProject) -> Unit,
         onStatus: (String) -> Unit
     ): Pair<ForgeProject, CloudRenderJob> {
@@ -861,8 +864,8 @@ class VideoAgentOrchestrator(
         onProjectUpdated(current)
 
         val resolvedPrompt = topic.trim()
-            .ifBlank { project.lastPrompt.trim() }
-            .ifBlank { project.planArtifact?.title ?: project.storyboard?.title ?: project.name }
+            .ifBlank { ProjectLifecycle.resolveMissionTopic(project) }
+            .ifBlank { project.name }
         val dispatchInputs = linkedMapOf(
             "job_id" to jobId,
             "workspace_dir" to gitHubConfig.workspaceDir.trim('/'),
@@ -877,6 +880,7 @@ class VideoAgentOrchestrator(
             "fps" to project.fps.toString(),
             "width" to project.aspectRatio.width.toString(),
             "height" to project.aspectRatio.height.toString(),
+            "aspect_ratio" to project.aspectRatio.label,
             "prompt" to resolvedPrompt,
             "duration_sec" to project.durationSec.toString()
         ).apply {
@@ -889,24 +893,28 @@ class VideoAgentOrchestrator(
         if (dispatchRes.isFailure) {
             job = job.copy(
                 status = CloudRunStatus.COMPLETED_FAILURE,
+                localVideoPath = null,
                 diagnosticsMessage = dispatchRes.exceptionOrNull()?.message
             )
-            current = upsertJob(current, job)
+            current = upsertJob(current.copy(activeVideoPath = null), job)
             onProjectUpdated(current)
             return current to job
         }
 
         // Wait briefly for GitHub to register the workflow run
-        val knownRunIds = project.renderJobs.mapNotNull { it.runId }.toSet()
+        val knownRunIds = project.renderJobs.mapNotNull { it.runId }.toSet() + allKnownRunIds
         var matchedRunId: Long? = null
         for (attempt in 1..15) {
             delay(3000)
             onStatus("Waiting for GitHub Actions runner assignment ($attempt/15)...")
-            val runs = gitHubClient.listWorkflowRuns(gitHubConfig, perPage = 10).getOrDefault(emptyList())
-            val candidate = runs.firstOrNull { run ->
+            val runs = gitHubClient.listWorkflowRuns(gitHubConfig, perPage = 12).getOrDefault(emptyList())
+            val freshRuns = runs.filter { run ->
                 val createdMs = runCatching { Instant.parse(run.createdAt).toEpochMilli() }.getOrDefault(0L)
-                run.id !in knownRunIds && createdMs >= dispatchTimeMs - 20_000L
+                run.id !in knownRunIds && createdMs >= dispatchTimeMs - 10_000L
             }
+            val candidate = freshRuns.firstOrNull {
+                it.displayTitle?.contains(jobId, ignoreCase = true) == true
+            } ?: freshRuns.firstOrNull()
             if (candidate != null) {
                 matchedRunId = candidate.id
                 job = job.copy(
@@ -924,9 +932,10 @@ class VideoAgentOrchestrator(
         if (matchedRunId == null) {
             job = job.copy(
                 status = CloudRunStatus.COMPLETED_FAILURE,
+                localVideoPath = null,
                 diagnosticsMessage = "Timed out locating dispatched GitHub Actions run. Check Actions tab in ${gitHubConfig.repoSlug()}."
             )
-            current = upsertJob(current, job)
+            current = upsertJob(current.copy(activeVideoPath = null), job)
             onProjectUpdated(current)
             return current to job
         }
@@ -967,7 +976,11 @@ class VideoAgentOrchestrator(
 
         // Download artifact (even on failure, so diagnostics.json / logs are retrieved!)
         onStatus("Downloading cloud render artifact & verification frames...")
-        val renderDir = projectStore.getRenderDirectory(jobId)
+        val renderDir = projectStore.getRenderDirectory(
+            missionId = current.id,
+            runId = matchedRunId,
+            jobId = jobId
+        )
         val artifactRes = gitHubClient.downloadRunArtifact(gitHubConfig, matchedRunId, jobId, renderDir)
 
         if (artifactRes.isSuccess) {
@@ -982,23 +995,32 @@ class VideoAgentOrchestrator(
                 ?: extracted.logs.entries.joinToString("\n") { "=== ${it.key} ===\n${it.value.takeLast(3000)}" }
                     .ifBlank { null }
 
+            val isSuccess = job.status == CloudRunStatus.COMPLETED_SUCCESS
+            val scopedVideo = if (isSuccess) extracted.videoPath else null
+
             job = job.copy(
-                currentStage = if (job.status == CloudRunStatus.COMPLETED_SUCCESS) PipelineStage.DONE else job.currentStage,
-                localVideoPath = extracted.videoPath,
+                currentStage = if (isSuccess) PipelineStage.DONE else job.currentStage,
+                localVideoPath = scopedVideo,
                 localFramePaths = extracted.framePaths,
                 qaReport = parsedQa,
                 report = parsedReport,
-                diagnosticsMessage = if (job.status != CloudRunStatus.COMPLETED_SUCCESS) diagText else null,
+                diagnosticsMessage = if (!isSuccess) diagText else null,
                 updatedAtMs = System.currentTimeMillis()
             )
-            if (extracted.videoPath != null) {
-                current = current.copy(activeVideoPath = extracted.videoPath)
+            current = if (isSuccess && scopedVideo != null) {
+                current.copy(activeVideoPath = scopedVideo)
+            } else {
+                current.copy(activeVideoPath = null)
             }
         } else if (job.status != CloudRunStatus.COMPLETED_SUCCESS) {
             val logTail = gitHubClient.getRunPrimaryJobLogs(gitHubConfig, matchedRunId)
                 .getOrNull()?.takeLast(3500)
                 ?: artifactRes.exceptionOrNull()?.message
-            job = job.copy(diagnosticsMessage = logTail)
+            job = job.copy(
+                localVideoPath = null,
+                diagnosticsMessage = logTail
+            )
+            current = current.copy(activeVideoPath = null)
         }
 
         current = upsertJob(current, job)

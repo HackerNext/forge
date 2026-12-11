@@ -621,12 +621,23 @@ class GitHubActionsClient(
             val trimmedConfig = normalizeConfig(config)
             val url = "$API_BASE/repos/${trimmedConfig.owner}/${trimmedConfig.repo}/actions/runs/$runId/artifacts"
             val artifactsResp = executeJson<GitHubArtifactsResponse>(apiRequest(url, trimmedConfig.token).get().build())
-            val targetArtifact = artifactsResp.artifacts.firstOrNull {
-                !it.expired && it.name == "forge-render-$jobId"
-            } ?: artifactsResp.artifacts.firstOrNull { !it.expired }
-                ?: error("No downloadable render artifacts found for run $runId.")
+            val nonExpired = artifactsResp.artifacts.filter { !it.expired }
+            val targetArtifact = nonExpired.firstOrNull {
+                it.name == "forge-render-$jobId"
+            } ?: if (jobId.startsWith("manual_") || nonExpired.none { it.name.startsWith("forge-render-") }) {
+                nonExpired.firstOrNull()
+            } else {
+                null
+            } ?: error("No downloadable render artifact matching job '$jobId' found for run $runId.")
 
             destDir.mkdirs()
+            destDir.listFiles()?.forEach { existing ->
+                if (existing.isDirectory && existing.name == "qa_frames") {
+                    existing.deleteRecursively()
+                } else if (existing.extension.equals("mp4", ignoreCase = true) || existing.name == "artifact.zip") {
+                    existing.delete()
+                }
+            }
             val zipFile = File(destDir, "artifact.zip")
 
             noRedirectClient.newCall(
@@ -697,11 +708,12 @@ class GitHubActionsClient(
                     outTarget.outputStream().use { out -> zis.copyTo(out) }
 
                     when {
-                        fileName == "final_reel.mp4" -> finalVideoPath = outTarget.absolutePath
+                        fileName == "output.mp4" -> finalVideoPath = outTarget.absolutePath
+                        fileName == "final_reel.mp4" && finalVideoPath == null ->
+                            finalVideoPath = outTarget.absolutePath
                         fileName == "forge_final.mp4" && finalVideoPath == null ->
                             finalVideoPath = outTarget.absolutePath
-                        fileName == "draft.mp4" || fileName == "forge_draft.mp4" || fileName.startsWith("output.") ||
-                            fileName.endsWith(".mp4", ignoreCase = true) ->
+                        fileName == "draft.mp4" || fileName == "forge_draft.mp4" ->
                             if (fallbackVideoPath == null) fallbackVideoPath = outTarget.absolutePath
                         isFrame -> framePaths += outTarget.absolutePath
                         fileName == "qa_report.json" -> qaReportJson = outTarget.readText()
