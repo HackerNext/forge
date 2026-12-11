@@ -160,6 +160,7 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
     val uiState: StateFlow<ForgeUiState> = _uiState.asStateFlow()
 
     private var activeLocalWorkflowJob: Job? = null
+    private var activeLocalWorkflowToken: Any? = null
     private var activeRenderJob: Job? = null
     private var activeBtwJob: Job? = null
     private var hasSyncedRemoteRunsOnBoot = false
@@ -517,9 +518,32 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun cancelLocalWorkflow() {
+        activeLocalWorkflowToken = null
         activeLocalWorkflowJob?.cancel()
         activeLocalWorkflowJob = null
         _uiState.update { it.copy(isLocalWorkflowRunning = false, localWorkflowLabel = "") }
+    }
+
+    private fun launchLocalWorkflow(
+        label: String,
+        block: suspend () -> Unit
+    ) {
+        val runToken = Any()
+        activeLocalWorkflowToken = runToken
+        activeLocalWorkflowJob?.cancel()
+        _uiState.update {
+            it.copy(isLocalWorkflowRunning = true, localWorkflowLabel = label)
+        }
+        activeLocalWorkflowJob = viewModelScope.launch {
+            try {
+                block()
+            } finally {
+                if (activeLocalWorkflowToken === runToken) {
+                    activeLocalWorkflowToken = null
+                    _uiState.update { it.copy(isLocalWorkflowRunning = false, localWorkflowLabel = "") }
+                }
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -559,6 +583,7 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
             originalTopic = resolvedTopic,
             grillHistory = if (isNewTopicInThread) emptyList() else curr.grillHistory,
             grillAlignmentSummary = if (isNewTopicInThread) "" else curr.grillAlignmentSummary,
+            researchBrief = if (isNewTopicInThread) null else curr.researchBrief,
             planArtifact = if (isNewTopicInThread) null else curr.planArtifact,
             pendingPlanComments = if (isNewTopicInThread) emptyList() else curr.pendingPlanComments,
             grillSession = GrillSession(
@@ -642,6 +667,7 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
         val curr = _uiState.value.activeProject
         val session = curr.grillSession
         val exactTopic = ProjectLifecycle.resolveMissionTopic(curr, session?.topic.orEmpty())
+            .ifBlank { session?.topic.orEmpty().trim() }
         val history = ProjectLifecycle.resolveEffectiveGrillHistory(curr)
         val alignment = session?.alignmentSummary?.ifBlank { null } ?: curr.grillAlignmentSummary
         val combinedBrief = ProjectLifecycle.buildCombinedGrillBrief(
@@ -649,15 +675,22 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
             history = history,
             alignmentSummary = alignment
         )
-        saveAndUpdateProject(
-            curr.copy(
-                originalTopic = exactTopic.ifBlank { curr.originalTopic },
-                lastPrompt = exactTopic.ifBlank { curr.lastPrompt },
-                grillHistory = history,
-                grillAlignmentSummary = alignment,
-                grillSession = session?.copy(currentQuestion = null)
-            )
+        val cleared = curr.copy(
+            originalTopic = exactTopic.ifBlank { curr.originalTopic },
+            lastPrompt = exactTopic.ifBlank { curr.lastPrompt },
+            grillHistory = history,
+            grillAlignmentSummary = alignment,
+            grillSession = null,
+            missionStatus = if (curr.planArtifact != null) MissionStatus.NEEDS_REVIEW else MissionStatus.IDLE
         )
+        saveAndUpdateProject(cleared)
+
+        if (exactTopic.isBlank() && combinedBrief.isBlank()) {
+            val err = HumanErrorFormatter.formatRawMessage("Enter a topic for /grill-me before drafting a plan.")
+            saveAndUpdateProject(appendErrorCard(cleared.copy(missionStatus = MissionStatus.FAILED), err))
+            return
+        }
+
         runPlanDraftOrRefine(
             instructions = combinedBrief.ifBlank { exactTopic },
             skipAppendUserMessage = true,
@@ -669,14 +702,29 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
         val curr = _uiState.value.activeProject
         val session = curr.grillSession
         val exactTopic = ProjectLifecycle.resolveMissionTopic(curr, session?.topic.orEmpty())
+            .ifBlank { session?.topic.orEmpty().trim() }
         val history = ProjectLifecycle.resolveEffectiveGrillHistory(curr)
         val alignment = session?.alignmentSummary?.ifBlank { null } ?: curr.grillAlignmentSummary
+        val combinedBrief = ProjectLifecycle.buildCombinedGrillBrief(
+            topic = exactTopic,
+            history = history,
+            alignmentSummary = alignment
+        )
+        if (exactTopic.isBlank() && combinedBrief.isBlank()) {
+            showMessage("Enter a topic for /grill-me before rendering.")
+            return
+        }
+        if (_uiState.value.isDispatchingRender || activeRenderJob?.isActive == true) {
+            showMessage("A cloud render is already running. Use /btw for side questions.")
+            return
+        }
         val cleared = curr.copy(
             originalTopic = exactTopic.ifBlank { curr.originalTopic },
             lastPrompt = exactTopic.ifBlank { curr.lastPrompt },
             grillHistory = history,
             grillAlignmentSummary = alignment,
-            grillSession = null
+            grillSession = null,
+            missionStatus = if (curr.planArtifact != null) MissionStatus.NEEDS_REVIEW else MissionStatus.IDLE
         )
         saveAndUpdateProject(cleared)
         dispatchCloudWorkflow(cleared, ExecutionMode.FAST, exactTopic)
@@ -688,68 +736,61 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
             appendMissingGeminiKeyError(_uiState.value.activeProject)
             return
         }
-        activeLocalWorkflowJob?.cancel()
-        activeLocalWorkflowJob = viewModelScope.launch {
-            _uiState.update {
-                it.copy(isLocalWorkflowRunning = true, localWorkflowLabel = "Preparing next question...")
-            }
-            try {
-                val proj = _uiState.value.projects.firstOrNull { it.id == projectId } ?: return@launch
-                val session = proj.grillSession ?: return@launch
-                val res = geminiService.runNextGrillQuestion(
-                    apiKey = apiKey,
-                    preferredModel = proj.selectedGeminiModelId,
-                    topic = session.topic,
-                    history = session.history,
-                    researchBrief = proj.researchBrief,
-                    selectedStack = proj.renderStack,
-                    referenceUrl = proj.referenceUrl,
-                    learnedRules = _uiState.value.learnedRules
-                )
-                val liveProj = _uiState.value.projects.firstOrNull { it.id == projectId } ?: return@launch
-                val liveSession = liveProj.grillSession ?: return@launch
+        launchLocalWorkflow("Preparing next question...") {
+            val proj = _uiState.value.projects.firstOrNull { it.id == projectId } ?: return@launchLocalWorkflow
+            val session = proj.grillSession ?: return@launchLocalWorkflow
+            val res = geminiService.runNextGrillQuestion(
+                apiKey = apiKey,
+                preferredModel = proj.selectedGeminiModelId,
+                topic = session.topic,
+                history = session.history,
+                researchBrief = proj.researchBrief,
+                selectedStack = proj.renderStack,
+                referenceUrl = proj.referenceUrl,
+                learnedRules = _uiState.value.learnedRules
+            )
+            res.exceptionOrNull()?.let { if (it is CancellationException) throw it }
+            val liveProj = _uiState.value.projects.firstOrNull { it.id == projectId } ?: return@launchLocalWorkflow
+            val liveSession = liveProj.grillSession ?: return@launchLocalWorkflow
 
-                if (res.isSuccess) {
-                    val step = res.getOrThrow()
-                    val nextSession = liveSession.copy(
-                        currentQuestion = step.nextQuestion,
-                        isAligned = step.isAligned,
-                        alignmentSummary = step.alignmentSummary,
-                        isLoadingNext = false
-                    )
-                    var nextProj = liveProj.copy(
-                        grillSession = nextSession,
-                        originalTopic = ProjectLifecycle.resolveMissionTopic(liveProj, liveSession.topic)
-                            .ifBlank { liveProj.originalTopic },
-                        grillHistory = nextSession.history,
-                        grillAlignmentSummary = step.alignmentSummary.ifBlank { liveProj.grillAlignmentSummary }
-                    )
-                    if (step.isAligned) {
-                        val answeredCount = nextSession.history.count { !it.skipped }
-                        nextProj = appendMessage(
-                            nextProj,
-                            AgentMessage(
-                                role = MessageRole.SYSTEM_EVENT,
-                                kind = MessageKind.STEP_LOG,
-                                content = "Creative direction aligned",
-                                stepSummary = "Grilled · $answeredCount answers",
-                                stepDetails = nextSession.history.map {
-                                    "${it.category}: ${if (it.skipped) "Skipped" else it.answer}"
-                                }
-                            )
+            if (res.isSuccess) {
+                val step = res.getOrThrow()
+                val nextSession = liveSession.copy(
+                    currentQuestion = step.nextQuestion,
+                    isAligned = step.isAligned,
+                    alignmentSummary = step.alignmentSummary,
+                    isLoadingNext = false
+                )
+                var nextProj = liveProj.copy(
+                    grillSession = nextSession,
+                    originalTopic = ProjectLifecycle.resolveMissionTopic(liveProj, liveSession.topic)
+                        .ifBlank { liveProj.originalTopic },
+                    grillHistory = nextSession.history,
+                    grillAlignmentSummary = step.alignmentSummary.ifBlank { liveProj.grillAlignmentSummary }
+                )
+                if (step.isAligned) {
+                    val answeredCount = nextSession.history.count { !it.skipped }
+                    nextProj = appendMessage(
+                        nextProj,
+                        AgentMessage(
+                            role = MessageRole.SYSTEM_EVENT,
+                            kind = MessageKind.STEP_LOG,
+                            content = "Creative direction aligned",
+                            stepSummary = "Grilled · $answeredCount answers",
+                            stepDetails = nextSession.history.map {
+                                "${it.category}: ${if (it.skipped) "Skipped" else it.answer}"
+                            }
                         )
-                    }
-                    saveAndUpdateProject(nextProj)
-                } else {
-                    val err = HumanErrorFormatter.format(res.exceptionOrNull())
-                    val resetProj = liveProj.copy(
-                        grillSession = liveSession.copy(isLoadingNext = false),
-                        missionStatus = MissionStatus.IDLE
                     )
-                    saveAndUpdateProject(appendErrorCard(resetProj, err))
                 }
-            } finally {
-                _uiState.update { it.copy(isLocalWorkflowRunning = false, localWorkflowLabel = "") }
+                saveAndUpdateProject(nextProj)
+            } else {
+                val err = HumanErrorFormatter.format(res.exceptionOrNull())
+                val resetProj = liveProj.copy(
+                    grillSession = liveSession.copy(isLoadingNext = false),
+                    missionStatus = MissionStatus.IDLE
+                )
+                saveAndUpdateProject(appendErrorCard(resetProj, err))
             }
         }
     }
@@ -782,59 +823,52 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
         updated = updated.copy(missionStatus = MissionStatus.RESEARCHING)
         saveAndUpdateProject(updated)
 
-        activeLocalWorkflowJob?.cancel()
-        activeLocalWorkflowJob = viewModelScope.launch {
-            _uiState.update {
-                it.copy(isLocalWorkflowRunning = true, localWorkflowLabel = "Researching with Search grounding...")
-            }
-            try {
-                val proj = _uiState.value.projects.firstOrNull { it.id == updated.id } ?: return@launch
-                val res = geminiService.runResearch(
-                    apiKey = apiKey,
-                    preferredModel = proj.selectedGeminiModelId,
-                    topic = topic,
-                    referenceUrl = proj.referenceUrl,
-                    learnedRules = _uiState.value.learnedRules
-                )
-                val live = _uiState.value.projects.firstOrNull { it.id == updated.id } ?: return@launch
-                if (res.isSuccess) {
-                    val brief = res.getOrThrow()
-                    val stepDetails = buildList {
-                        add(if (brief.groundedWithSearch) "Grounded with Google Search" else "Standard Gemini knowledge pass")
-                        if (brief.searchQueries.isNotEmpty()) add("Queries: ${brief.searchQueries.joinToString(", ")}")
-                        brief.facts.forEach { add("${it.title}: ${it.detail}") }
-                    }
-                    var next = live.copy(
-                        researchBrief = brief,
-                        missionStatus = if (live.planArtifact != null) MissionStatus.NEEDS_REVIEW else MissionStatus.IDLE
-                    )
-                    next = appendMessage(
-                        next,
-                        AgentMessage(
-                            role = MessageRole.SYSTEM_EVENT,
-                            kind = MessageKind.STEP_LOG,
-                            content = brief.summary,
-                            stepSummary = "Researched · ${brief.facts.size} facts",
-                            stepDetails = stepDetails
-                        )
-                    )
-                    next = appendMessage(
-                        next,
-                        AgentMessage(
-                            role = MessageRole.ASSISTANT,
-                            kind = MessageKind.RESEARCH_ARTIFACT,
-                            content = brief.summary
-                        )
-                    )
-                    saveAndUpdateProject(next)
-                } else {
-                    val err = HumanErrorFormatter.format(res.exceptionOrNull())
-                    saveAndUpdateProject(
-                        appendErrorCard(live.copy(missionStatus = MissionStatus.FAILED), err)
-                    )
+        launchLocalWorkflow("Researching with Search grounding...") {
+            val proj = _uiState.value.projects.firstOrNull { it.id == updated.id } ?: return@launchLocalWorkflow
+            val res = geminiService.runResearch(
+                apiKey = apiKey,
+                preferredModel = proj.selectedGeminiModelId,
+                topic = topic,
+                referenceUrl = proj.referenceUrl,
+                learnedRules = _uiState.value.learnedRules
+            )
+            res.exceptionOrNull()?.let { if (it is CancellationException) throw it }
+            val live = _uiState.value.projects.firstOrNull { it.id == updated.id } ?: return@launchLocalWorkflow
+            if (res.isSuccess) {
+                val brief = res.getOrThrow()
+                val stepDetails = buildList {
+                    add(if (brief.groundedWithSearch) "Grounded with Google Search" else "Standard Gemini knowledge pass")
+                    if (brief.searchQueries.isNotEmpty()) add("Queries: ${brief.searchQueries.joinToString(", ")}")
+                    brief.facts.forEach { add("${it.title}: ${it.detail}") }
                 }
-            } finally {
-                _uiState.update { it.copy(isLocalWorkflowRunning = false, localWorkflowLabel = "") }
+                var next = live.copy(
+                    researchBrief = brief,
+                    missionStatus = if (live.planArtifact != null) MissionStatus.NEEDS_REVIEW else MissionStatus.IDLE
+                )
+                next = appendMessage(
+                    next,
+                    AgentMessage(
+                        role = MessageRole.SYSTEM_EVENT,
+                        kind = MessageKind.STEP_LOG,
+                        content = brief.summary,
+                        stepSummary = "Researched · ${brief.facts.size} facts",
+                        stepDetails = stepDetails
+                    )
+                )
+                next = appendMessage(
+                    next,
+                    AgentMessage(
+                        role = MessageRole.ASSISTANT,
+                        kind = MessageKind.RESEARCH_ARTIFACT,
+                        content = brief.summary
+                    )
+                )
+                saveAndUpdateProject(next)
+            } else {
+                val err = HumanErrorFormatter.format(res.exceptionOrNull())
+                saveAndUpdateProject(
+                    appendErrorCard(live.copy(missionStatus = MissionStatus.FAILED), err)
+                )
             }
         }
     }
@@ -879,62 +913,55 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
         }
         saveAndUpdateProject(updated)
 
-        activeLocalWorkflowJob?.cancel()
-        activeLocalWorkflowJob = viewModelScope.launch {
-            _uiState.update {
-                it.copy(isLocalWorkflowRunning = true, localWorkflowLabel = "Drafting shot-by-shot Plan Artifact...")
-            }
-            try {
-                val proj = _uiState.value.projects.firstOrNull { it.id == updated.id } ?: return@launch
-                val res = geminiService.runPlanDraftOrRefine(
-                    apiKey = apiKey,
-                    preferredModel = proj.selectedGeminiModelId,
-                    project = proj,
-                    instructions = effectiveInstructions,
-                    learnedRules = _uiState.value.learnedRules,
-                    existingPlan = proj.planArtifact,
-                    pendingComments = proj.pendingPlanComments
+        launchLocalWorkflow("Drafting shot-by-shot Plan Artifact...") {
+            val proj = _uiState.value.projects.firstOrNull { it.id == updated.id } ?: return@launchLocalWorkflow
+            val res = geminiService.runPlanDraftOrRefine(
+                apiKey = apiKey,
+                preferredModel = proj.selectedGeminiModelId,
+                project = proj,
+                instructions = effectiveInstructions,
+                learnedRules = _uiState.value.learnedRules,
+                existingPlan = proj.planArtifact,
+                pendingComments = proj.pendingPlanComments
+            )
+            res.exceptionOrNull()?.let { if (it is CancellationException) throw it }
+            val live = _uiState.value.projects.firstOrNull { it.id == updated.id } ?: return@launchLocalWorkflow
+            if (res.isSuccess) {
+                val plan = res.getOrThrow()
+                val syncedStoryboard = syncPlanToStoryboard(plan, live)
+                var next = live.copy(
+                    name = if (ProjectLifecycle.shouldAutoRenameStarter(live)) plan.title else live.name,
+                    planArtifact = plan,
+                    storyboard = syncedStoryboard,
+                    pendingPlanComments = emptyList(),
+                    missionStatus = MissionStatus.NEEDS_REVIEW
                 )
-                val live = _uiState.value.projects.firstOrNull { it.id == updated.id } ?: return@launch
-                if (res.isSuccess) {
-                    val plan = res.getOrThrow()
-                    val syncedStoryboard = syncPlanToStoryboard(plan, live)
-                    var next = live.copy(
-                        name = if (ProjectLifecycle.shouldAutoRenameStarter(live)) plan.title else live.name,
-                        planArtifact = plan,
-                        storyboard = syncedStoryboard,
-                        pendingPlanComments = emptyList(),
-                        missionStatus = MissionStatus.NEEDS_REVIEW
+                next = appendMessage(
+                    next,
+                    AgentMessage(
+                        role = MessageRole.SYSTEM_EVENT,
+                        kind = MessageKind.STEP_LOG,
+                        content = "Plan Artifact rev ${plan.revision}",
+                        stepSummary = "Planned · ${plan.beats.size} beats",
+                        stepDetails = listOf(
+                            "Stack: ${plan.selectedStack.label}",
+                            "Characters: ${plan.characters.size}",
+                            plan.logline
+                        ).filter { it.isNotBlank() }
                     )
-                    next = appendMessage(
-                        next,
-                        AgentMessage(
-                            role = MessageRole.SYSTEM_EVENT,
-                            kind = MessageKind.STEP_LOG,
-                            content = "Plan Artifact rev ${plan.revision}",
-                            stepSummary = "Planned · ${plan.beats.size} beats",
-                            stepDetails = listOf(
-                                "Stack: ${plan.selectedStack.label}",
-                                "Characters: ${plan.characters.size}",
-                                plan.logline
-                            ).filter { it.isNotBlank() }
-                        )
+                )
+                next = appendMessage(
+                    next,
+                    AgentMessage(
+                        role = MessageRole.ASSISTANT,
+                        kind = MessageKind.PLAN_ARTIFACT,
+                        content = plan.logline.ifBlank { plan.title }
                     )
-                    next = appendMessage(
-                        next,
-                        AgentMessage(
-                            role = MessageRole.ASSISTANT,
-                            kind = MessageKind.PLAN_ARTIFACT,
-                            content = plan.logline.ifBlank { plan.title }
-                        )
-                    )
-                    saveAndUpdateProject(next)
-                } else {
-                    val err = HumanErrorFormatter.format(res.exceptionOrNull())
-                    saveAndUpdateProject(appendErrorCard(live, err))
-                }
-            } finally {
-                _uiState.update { it.copy(isLocalWorkflowRunning = false, localWorkflowLabel = "") }
+                )
+                saveAndUpdateProject(next)
+            } else {
+                val err = HumanErrorFormatter.format(res.exceptionOrNull())
+                saveAndUpdateProject(appendErrorCard(live.copy(missionStatus = MissionStatus.FAILED), err))
             }
         }
     }
@@ -1105,38 +1132,31 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
-        activeLocalWorkflowJob?.cancel()
-        activeLocalWorkflowJob = viewModelScope.launch {
-            _uiState.update {
-                it.copy(isLocalWorkflowRunning = true, localWorkflowLabel = "Distilling persistent /learn rule...")
-            }
-            try {
-                val res = geminiService.runLearnRuleExtraction(
-                    apiKey = apiKey,
-                    preferredModel = updated.selectedGeminiModelId,
-                    feedback = feedback,
-                    project = updated
-                )
-                val live = _uiState.value.projects.firstOrNull { it.id == updated.id } ?: return@launch
-                if (res.isSuccess) {
-                    val proposal = res.getOrThrow()
-                    var next = live.copy(ruleProposals = live.ruleProposals + proposal)
-                    next = appendMessage(
-                        next,
-                        AgentMessage(
-                            role = MessageRole.ASSISTANT,
-                            kind = MessageKind.RULE_PROPOSAL,
-                            content = proposal.ruleText,
-                            ruleProposalId = proposal.id
-                        )
+        launchLocalWorkflow("Distilling persistent /learn rule...") {
+            val res = geminiService.runLearnRuleExtraction(
+                apiKey = apiKey,
+                preferredModel = updated.selectedGeminiModelId,
+                feedback = feedback,
+                project = updated
+            )
+            res.exceptionOrNull()?.let { if (it is CancellationException) throw it }
+            val live = _uiState.value.projects.firstOrNull { it.id == updated.id } ?: return@launchLocalWorkflow
+            if (res.isSuccess) {
+                val proposal = res.getOrThrow()
+                var next = live.copy(ruleProposals = live.ruleProposals + proposal)
+                next = appendMessage(
+                    next,
+                    AgentMessage(
+                        role = MessageRole.ASSISTANT,
+                        kind = MessageKind.RULE_PROPOSAL,
+                        content = proposal.ruleText,
+                        ruleProposalId = proposal.id
                     )
-                    saveAndUpdateProject(next)
-                } else {
-                    val err = HumanErrorFormatter.format(res.exceptionOrNull())
-                    saveAndUpdateProject(appendErrorCard(live, err))
-                }
-            } finally {
-                _uiState.update { it.copy(isLocalWorkflowRunning = false, localWorkflowLabel = "") }
+                )
+                saveAndUpdateProject(next)
+            } else {
+                val err = HumanErrorFormatter.format(res.exceptionOrNull())
+                saveAndUpdateProject(appendErrorCard(live, err))
             }
         }
     }
@@ -1248,93 +1268,89 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
-        activeLocalWorkflowJob?.cancel()
-        activeLocalWorkflowJob = viewModelScope.launch {
-            _uiState.update {
-                it.copy(isLocalWorkflowRunning = true, localWorkflowLabel = "Goal mode: Researching & planning...")
-            }
+        launchLocalWorkflow("Goal mode: Researching & planning...") {
             var working = initialProject.copy(missionStatus = MissionStatus.RESEARCHING)
             saveAndUpdateProject(working)
-            try {
-                // Step 1: /research
-                val researchRes = geminiService.runResearch(
-                    apiKey = apiKey,
-                    preferredModel = working.selectedGeminiModelId,
-                    topic = topic,
-                    referenceUrl = working.referenceUrl,
-                    learnedRules = _uiState.value.learnedRules
+            // Step 1: /research
+            val researchRes = geminiService.runResearch(
+                apiKey = apiKey,
+                preferredModel = working.selectedGeminiModelId,
+                topic = topic,
+                referenceUrl = working.referenceUrl,
+                learnedRules = _uiState.value.learnedRules
+            )
+            researchRes.exceptionOrNull()?.let { if (it is CancellationException) throw it }
+            if (researchRes.isSuccess) {
+                val brief = researchRes.getOrThrow()
+                working = working.copy(researchBrief = brief)
+                working = appendMessage(
+                    working,
+                    AgentMessage(
+                        role = MessageRole.SYSTEM_EVENT,
+                        kind = MessageKind.STEP_LOG,
+                        content = brief.summary,
+                        stepSummary = "Researched · ${brief.facts.size} facts",
+                        stepDetails = brief.facts.map { "${it.title}: ${it.detail}" }
+                    )
                 )
-                if (researchRes.isSuccess) {
-                    val brief = researchRes.getOrThrow()
-                    working = working.copy(researchBrief = brief)
-                    working = appendMessage(
-                        working,
-                        AgentMessage(
-                            role = MessageRole.SYSTEM_EVENT,
-                            kind = MessageKind.STEP_LOG,
-                            content = brief.summary,
-                            stepSummary = "Researched · ${brief.facts.size} facts",
-                            stepDetails = brief.facts.map { "${it.title}: ${it.detail}" }
-                        )
+                working = appendMessage(
+                    working,
+                    AgentMessage(
+                        role = MessageRole.ASSISTANT,
+                        kind = MessageKind.RESEARCH_ARTIFACT,
+                        content = brief.summary
                     )
-                    working = appendMessage(
-                        working,
-                        AgentMessage(
-                            role = MessageRole.ASSISTANT,
-                            kind = MessageKind.RESEARCH_ARTIFACT,
-                            content = brief.summary
-                        )
-                    )
-                    saveAndUpdateProject(working)
-                }
+                )
+                saveAndUpdateProject(working)
+            }
 
-                // Step 2: /plan
-                _uiState.update { it.copy(localWorkflowLabel = "Goal mode: Locking shot-by-shot plan...") }
-                val planRes = geminiService.runPlanDraftOrRefine(
-                    apiKey = apiKey,
-                    preferredModel = working.selectedGeminiModelId,
-                    project = working,
-                    instructions = topic,
-                    learnedRules = _uiState.value.learnedRules,
-                    existingPlan = working.planArtifact,
-                    pendingComments = working.pendingPlanComments
+            // Step 2: /plan
+            _uiState.update { it.copy(localWorkflowLabel = "Goal mode: Locking shot-by-shot plan...") }
+            val planRes = geminiService.runPlanDraftOrRefine(
+                apiKey = apiKey,
+                preferredModel = working.selectedGeminiModelId,
+                project = working,
+                instructions = topic,
+                learnedRules = _uiState.value.learnedRules,
+                existingPlan = working.planArtifact,
+                pendingComments = working.pendingPlanComments
+            )
+            planRes.exceptionOrNull()?.let { if (it is CancellationException) throw it }
+            if (planRes.isSuccess) {
+                val plan = planRes.getOrThrow().copy(isLocked = true)
+                working = working.copy(
+                    planArtifact = plan,
+                    storyboard = syncPlanToStoryboard(plan, working),
+                    pendingPlanComments = emptyList()
                 )
-                if (planRes.isSuccess) {
-                    val plan = planRes.getOrThrow().copy(isLocked = true)
-                    working = working.copy(
-                        planArtifact = plan,
-                        storyboard = syncPlanToStoryboard(plan, working),
-                        pendingPlanComments = emptyList()
+                working = appendMessage(
+                    working,
+                    AgentMessage(
+                        role = MessageRole.SYSTEM_EVENT,
+                        kind = MessageKind.STEP_LOG,
+                        content = "Locked Plan Artifact rev ${plan.revision}",
+                        stepSummary = "Planned · ${plan.beats.size} beats",
+                        stepDetails = listOf("Stack: ${plan.selectedStack.label}", plan.logline).filter { it.isNotBlank() }
                     )
-                    working = appendMessage(
-                        working,
-                        AgentMessage(
-                            role = MessageRole.SYSTEM_EVENT,
-                            kind = MessageKind.STEP_LOG,
-                            content = "Locked Plan Artifact rev ${plan.revision}",
-                            stepSummary = "Planned · ${plan.beats.size} beats",
-                            stepDetails = listOf("Stack: ${plan.selectedStack.label}", plan.logline).filter { it.isNotBlank() }
-                        )
+                )
+                working = appendMessage(
+                    working,
+                    AgentMessage(
+                        role = MessageRole.ASSISTANT,
+                        kind = MessageKind.PLAN_ARTIFACT,
+                        content = plan.logline.ifBlank { plan.title }
                     )
-                    working = appendMessage(
-                        working,
-                        AgentMessage(
-                            role = MessageRole.ASSISTANT,
-                            kind = MessageKind.PLAN_ARTIFACT,
-                            content = plan.logline.ifBlank { plan.title }
-                        )
-                    )
-                    saveAndUpdateProject(working)
-                } else {
-                    val err = HumanErrorFormatter.format(planRes.exceptionOrNull())
-                    saveAndUpdateProject(appendErrorCard(working, err))
-                    return@launch
-                }
-            } finally {
-                _uiState.update { it.copy(isLocalWorkflowRunning = false, localWorkflowLabel = "") }
+                )
+                saveAndUpdateProject(working)
+            } else {
+                val err = HumanErrorFormatter.format(planRes.exceptionOrNull())
+                saveAndUpdateProject(appendErrorCard(working.copy(missionStatus = MissionStatus.FAILED), err))
+                return@launchLocalWorkflow
             }
 
             // Step 3: Auto-dispatch to Cloud Workflow
+            activeLocalWorkflowToken = null
+            _uiState.update { it.copy(isLocalWorkflowRunning = false, localWorkflowLabel = "") }
             dispatchCloudWorkflow(working, ExecutionMode.GOAL, topic)
         }
     }
@@ -1374,7 +1390,12 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
         val plan = project.planArtifact
         val exactTopic = ProjectLifecycle.resolveMissionTopic(project, topicInput)
             .ifBlank { topicInput.trim() }
-            .ifBlank { project.name }
+            .ifBlank { plan?.title.orEmpty().trim() }
+            .ifBlank { project.name.takeIf { !ProjectLifecycle.isGenericTopicPlaceholder(it) }.orEmpty() }
+        if (exactTopic.isBlank()) {
+            showMessage("Describe your video topic before dispatching a cloud render.")
+            return
+        }
         val preDispatchProject = project.copy(
             originalTopic = exactTopic.ifBlank { project.originalTopic },
             lastPrompt = exactTopic.ifBlank { project.lastPrompt },

@@ -356,11 +356,14 @@ Return ONLY valid JSON matching this schema:
             }
 
             val refLine = if (project.referenceUrl.isNotBlank()) "\nReference URL: ${project.referenceUrl}" else ""
+            val cleanInstructions = instructions.trim()
+            val isStructuredOrMeta = ProjectLifecycle.isRefinementInstruction(cleanInstructions) ||
+                cleanInstructions.startsWith("Topic:", ignoreCase = true)
             val originalTopic = ProjectLifecycle.resolveMissionTopic(
                 project,
-                if (ProjectLifecycle.isRefinementInstruction(instructions)) "" else instructions
+                if (isStructuredOrMeta) "" else cleanInstructions
             ).ifBlank { project.name }
-            val extraDirection = instructions.trim().takeIf {
+            val extraDirection = cleanInstructions.takeIf {
                 it.isNotBlank() && it != originalTopic
             }?.let { "\nAdditional Direction:\n$it" }.orEmpty()
 
@@ -577,7 +580,7 @@ Return ONLY valid JSON matching this schema:
                     if ("flash-lite" !in candidate.lowercase()) {
                         put("temperature", temperature)
                     }
-                    put("maxOutputTokens", 4096)
+                    put("maxOutputTokens", 8192)
                     if (expectJsonMime && !useGoogleSearch) {
                         put("responseMimeType", "application/json")
                     }
@@ -605,7 +608,7 @@ Return ONLY valid JSON matching this schema:
                     if ("api key not valid" in lowerErr || "api_key_invalid" in lowerErr) {
                         error(lastError!!)
                     }
-                    if (resp.code in setOf(404, 429, 503)) {
+                    if (resp.code in setOf(404, 429, 500, 502, 503, 504)) {
                         return@use
                     }
                     if (resp.code == 400 && useGoogleSearch) {
@@ -657,8 +660,16 @@ Return ONLY valid JSON matching this schema:
     }
 
     private fun extractJsonObject(raw: String): JsonObject? {
-        val cleaned = raw.trim()
+        var cleaned = raw.trim()
+        val fenceRegex = Regex("```(?:json|JSON)?\\s*\\n([\\s\\S]*?)\\n?```")
+        val fenced = fenceRegex.find(cleaned)
+        if (fenced != null) {
+            val inner = fenced.groupValues[1].trim()
+            if (inner.startsWith("{")) cleaned = inner
+        }
+        cleaned = cleaned
             .removePrefix("```json")
+            .removePrefix("```JSON")
             .removePrefix("```")
             .removeSuffix("```")
             .trim()

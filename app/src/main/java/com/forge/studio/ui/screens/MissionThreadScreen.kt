@@ -111,8 +111,11 @@ fun MissionThreadScreen(
         }
     }
 
-    LaunchedEffect(visibleMessages.size) {
-        if (visibleMessages.isNotEmpty()) {
+    LaunchedEffect(visibleMessages.size, uiState.isLocalWorkflowRunning, uiState.isDispatchingRender) {
+        val totalItems = listState.layoutInfo.totalItemsCount
+        if (totalItems > 0) {
+            listState.animateScrollToItem(totalItems - 1)
+        } else if (visibleMessages.isNotEmpty()) {
             listState.animateScrollToItem(visibleMessages.lastIndex)
         }
     }

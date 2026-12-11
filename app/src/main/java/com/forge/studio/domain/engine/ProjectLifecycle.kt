@@ -182,9 +182,18 @@ object ProjectLifecycle {
             if (planBody.isNotBlank()) {
                 append("\n\n=== LOCKED PLAN ===\n")
                 append(planBody)
-            } else if (planSummary.isNotBlank() && !head.contains(planSummary)) {
-                append("\n\n=== PLAN & RULES ===\n")
-                append(planSummary)
+            } else if (planSummary.isNotBlank()) {
+                val remainder = if (grillBrief.isNotBlank() && planSummary.startsWith(grillBrief)) {
+                    planSummary.removePrefix(grillBrief).trim()
+                } else if (planSummary == head || head.contains(planSummary)) {
+                    ""
+                } else {
+                    planSummary.trim()
+                }
+                if (remainder.isNotBlank()) {
+                    append("\n\n=== PLAN & RULES ===\n")
+                    append(remainder)
+                }
             }
         }.trim().take(maxChars)
     }

@@ -159,8 +159,9 @@ object CloudEngineTemplates {
 
         val activeRules = learnedRules.filter { it.enabled }
         val activeSkillSlugs = enabledSkills.filter { it.enabled }.map { it.slug }
-        val planSummary = ProjectLifecycle.buildCloudPlanSummary(project, activeRules, topic)
-        val exactTopic = ProjectLifecycle.resolveMissionTopic(project, topic).ifBlank { topic }
+        val cleanTopicArg = if (topic.trimStart().startsWith("Topic:", ignoreCase = true)) "" else topic
+        val exactTopic = ProjectLifecycle.resolveMissionTopic(project, cleanTopicArg).ifBlank { topic }
+        val planSummary = ProjectLifecycle.buildCloudPlanSummary(project, activeRules, exactTopic)
 
         val jobSpecJson = prettyJson.encodeToString(
             buildJsonObject {

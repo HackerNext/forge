@@ -7,9 +7,17 @@ import com.forge.studio.domain.model.AttachmentKind
 import com.forge.studio.domain.model.CloudRenderJob
 import com.forge.studio.domain.model.CloudRunStatus
 import com.forge.studio.domain.model.DirectorMode
+import com.forge.studio.domain.model.ExecutionMode
+import com.forge.studio.domain.model.GrillQaEntry
+import com.forge.studio.domain.model.GrillSession
+import com.forge.studio.domain.model.LearnedRule
 import com.forge.studio.domain.model.MediaAttachment
 import com.forge.studio.domain.model.MissionStatus
+import com.forge.studio.domain.model.RenderStack
 import com.forge.studio.domain.model.VideoAspectRatio
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -224,5 +232,62 @@ class ProjectLifecycleTest {
             starter.copy(activeVideoPath = renderVideo.absolutePath)
         )
         assertFalse("renders/" in staleDraftGroups.map { it.folderName })
+    }
+
+    @Test
+    fun `grill brief and cloud dispatch bundle preserve topic and answers without duplication`() {
+        val starter = CloudEngineTemplates.createStarterProject("New Mission").copy(
+            renderStack = RenderStack.COMIC_2D,
+            originalTopic = "How the Library of Alexandria burned",
+            lastPrompt = "How the Library of Alexandria burned",
+            grillSession = GrillSession(
+                topic = "How the Library of Alexandria burned",
+                history = listOf(
+                    GrillQaEntry("Hook", "Which hook?", "Start inside the burning scroll vault", skipped = false),
+                    GrillQaEntry("Pacing", "Cut cadence?", "Skipped", skipped = true),
+                    GrillQaEntry("Voice Tone", "Tone?", "Urgent cinematic baritone", skipped = false)
+                ),
+                isAligned = true,
+                alignmentSummary = "Fast dark-history cut opening inside the scroll vault."
+            )
+        )
+        val rules = listOf(
+            LearnedRule(title = "Short captions", ruleText = "Keep captions under 4 words")
+        )
+        val history = ProjectLifecycle.resolveEffectiveGrillHistory(starter)
+        val brief = ProjectLifecycle.buildCombinedGrillBrief(
+            topic = starter.originalTopic,
+            history = history,
+            alignmentSummary = starter.grillSession!!.alignmentSummary
+        )
+        assertTrue(brief.contains("Topic: How the Library of Alexandria burned"))
+        assertTrue(brief.contains("Start inside the burning scroll vault"))
+        assertTrue(brief.contains("Urgent cinematic baritone"))
+        assertFalse(brief.contains("Cut cadence?"))
+
+        val planSummary = ProjectLifecycle.buildCloudPlanSummary(starter, rules, starter.originalTopic)
+        val dispatchPrompt = ProjectLifecycle.buildCloudDispatchPrompt(starter, starter.originalTopic, planSummary)
+        assertTrue(dispatchPrompt.contains("Start inside the burning scroll vault"))
+        assertTrue(dispatchPrompt.contains("Keep captions under 4 words"))
+        // Ensure the Creative Direction block is not duplicated inside dispatchPrompt
+        assertEquals(1, dispatchPrompt.split("Creative Direction (/grill-me Q&A):").size - 1)
+
+        val (textFiles, _) = CloudEngineTemplates.buildMissionDispatchBundle(
+            workspaceDir = "work",
+            enabledSkills = emptyList(),
+            brandKit = com.forge.studio.domain.model.BrandKit(),
+            learnedRules = rules,
+            jobId = "fg_test",
+            project = starter.copy(grillSession = null, grillHistory = history, grillAlignmentSummary = starter.grillSession!!.alignmentSummary),
+            topic = dispatchPrompt,
+            planArtifact = null,
+            researchBrief = null,
+            executionMode = ExecutionMode.FAST
+        )
+        val spec = Json.parseToJsonElement(textFiles["work/job_spec.json"]!!).jsonObject
+        assertEquals("How the Library of Alexandria burned", spec["topic"]!!.jsonPrimitive.content)
+        assertEquals(dispatchPrompt, spec["prompt"]!!.jsonPrimitive.content)
+        val specPlanSummary = spec["plan_summary"]!!.jsonPrimitive.content
+        assertEquals(1, specPlanSummary.split("Creative Direction (/grill-me Q&A):").size - 1)
     }
 }

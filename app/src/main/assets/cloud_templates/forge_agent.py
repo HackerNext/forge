@@ -3,7 +3,7 @@
 Forge Phase 2 Multi-Stack Autonomous Video Engine (forge_agent.py)
 Supports pluggable visual stacks (--stack):
   - auto        : Gemini Director chooses the optimal stack for the topic
-  - comic-2d    : Character sheet + native 9:16 Cloudflare FLUX.2 Klein 4B (multipart/form-data, input_image_0) + flux-1-schnell fallback + Shot Director FFmpeg motion
+  - comic-2d    : Single portrait reference + native 9:16 Cloudflare FLUX.2 Klein 4B (multipart/form-data, input_image_0) + flux-1-schnell fallback + Shot Director FFmpeg motion
   - threejs-3d  : Self-contained Three.js 3D scene with Shot Director camera paths + HyperFrames lint/check/render
   - hyperframes : Self-contained GSAP + HTML kinetic blocks + HyperFrames lint/check/render
   - i2v-gpu     : Cloudflare FLUX keyframes + headless Kaggle GPU notebook dispatch (cleanly falls back to comic-2d if Kaggle credentials are empty)
@@ -54,6 +54,24 @@ LOCKED_STYLE_BIBLE = (
     "dramatic deep blue shadows and warm orange rim lighting, "
     "expressive comic-anime character proportions, cinematic framing, "
     "vertical 9:16, no text, no letters, no speech bubbles"
+)
+THREEJS_3D_STYLE_BIBLE = (
+    "Cinematic real-time 3D WebGL scene, moody obsidian studio backdrop, "
+    "terracotta #D97757 key lighting and cool cyan #38BDF8 rim lighting, "
+    "metallic architectural geometry, volumetric fog, dynamic 3D camera choreography, "
+    "no 2D comic outlines, no text"
+)
+HYPERFRAMES_STYLE_BIBLE = (
+    "Modern warm editorial motion graphics, deep charcoal #141413 canvas, "
+    "crisp off-white #F4F3EE kinetic typography, terracotta #D97757 and slate blue #7B9BB8 accents, "
+    "GSAP choreographed transitions, clean minimalist layout"
+)
+SINGLE_SCENE_DIRECTIVE = (
+    "single scene, dynamic cinematic composition, NOT a character sheet, "
+    "NOT split screen, NOT duplicate characters"
+)
+CHARACTER_PORTRAIT_DIRECTIVE = (
+    "single character portrait, head and shoulders only, centered, plain dark background"
 )
 
 ALLOWED_STACKS = ("auto", "comic-2d", "threejs-3d", "hyperframes", "i2v-gpu")
@@ -377,12 +395,17 @@ def _strip_code_fences(raw: str) -> str:
     text = raw.strip()
     if text.startswith("```"):
         lines = text.splitlines()
-        if lines and lines[0].startswith("```"):
+        if lines and lines[0].lstrip().startswith("```"):
             lines = lines[1:]
         if lines and lines[-1].strip().startswith("```"):
             lines = lines[:-1]
         text = "\n".join(lines).strip()
-    return text
+    fence_match = re.search(r"```(?:json|JSON)?\s*\n([\s\S]*?)\n?```", text)
+    if fence_match:
+        inner = fence_match.group(1).strip()
+        if inner.startswith("{"):
+            return inner
+    return re.sub(r"^\s*```(?:json|JSON)?\s*|\s*```\s*$", "", text).strip()
 
 
 def _extract_json_object(raw: str | None) -> dict[str, Any] | None:
@@ -398,6 +421,14 @@ def _extract_json_object(raw: str | None) -> dict[str, Any] | None:
 
     start = cleaned.find("{")
     if start >= 0:
+        end = cleaned.rfind("}")
+        if end > start:
+            try:
+                parsed = json.loads(cleaned[start : end + 1])
+                if isinstance(parsed, dict):
+                    return parsed
+            except Exception:
+                pass
         try:
             decoder = json.JSONDecoder()
             parsed, _ = decoder.raw_decode(cleaned[start:])
@@ -405,13 +436,6 @@ def _extract_json_object(raw: str | None) -> dict[str, Any] | None:
                 return parsed
         except Exception:
             pass
-        end = cleaned.rfind("}")
-        if end > start:
-            try:
-                parsed = json.loads(cleaned[start : end + 1])
-                return parsed if isinstance(parsed, dict) else None
-            except Exception:
-                return None
     return None
 
 
@@ -1012,18 +1036,41 @@ def _normalize_sfx_category(raw_sfx: str, raw_keyword: str, camera: str, idx: in
     return "whoosh", keyword
 
 
+def _style_bible_for_stack(stack_mode: str, raw_style_bible: str = "") -> str:
+    norm = normalize_stack_mode(stack_mode)
+    if norm == "threejs-3d":
+        cand = re.sub(r"\s+", " ", str(raw_style_bible or "").strip())
+        if cand and "2d cel-shaded" not in cand.lower() and "comic book" not in cand.lower():
+            return cand
+        return THREEJS_3D_STYLE_BIBLE
+    if norm == "hyperframes":
+        cand = re.sub(r"\s+", " ", str(raw_style_bible or "").strip())
+        if cand and "2d cel-shaded" not in cand.lower() and "comic book" not in cand.lower():
+            return cand
+        return HYPERFRAMES_STYLE_BIBLE
+    return LOCKED_STYLE_BIBLE
+
+
 def _build_locked_image_prompt(
     raw_prompt: str,
     speaker: str,
     spoken_text: str,
     characters: dict[str, str],
     shot_framing: str = "wide",
+    style_bible: str = LOCKED_STYLE_BIBLE,
+    stack_mode: str = "comic-2d",
 ) -> str:
+    active_style = str(style_bible or "").strip() or _style_bible_for_stack(stack_mode)
     base = re.sub(r"\s+", " ", str(raw_prompt or "").strip()).strip(" .")
     if not base:
-        base = f"Dramatic dark comic panel illustrating: {spoken_text}"
+        if stack_mode == "threejs-3d":
+            base = f"Cinematic 3D camera scene illustrating: {spoken_text}"
+        elif stack_mode == "hyperframes":
+            base = f"Warm editorial kinetic motion frame illustrating: {spoken_text}"
+        else:
+            base = f"Dramatic dark comic panel illustrating: {spoken_text}"
 
-    base = base.replace(LOCKED_STYLE_BIBLE, "").strip(" ,.")
+    base = base.replace(LOCKED_STYLE_BIBLE, "").replace(active_style, "").replace(SINGLE_SCENE_DIRECTIVE, "").strip(" ,.")
     framing_cue = FRAMING_PROMPT_CUES.get(shot_framing, FRAMING_PROMPT_CUES["wide"])
     if shot_framing.replace("_", " ") not in base.lower():
         base = f"{framing_cue}: {base}"
@@ -1047,12 +1094,16 @@ def _build_locked_image_prompt(
     if mentioned_descs:
         prefix_parts.append("; ".join(mentioned_descs))
     prefix = ". ".join(p.strip(" .") for p in prefix_parts if p.strip(" ."))
-    max_prefix = max(120, 2048 - len(LOCKED_STYLE_BIBLE) - 2)
+    if stack_mode in {"threejs-3d", "hyperframes"}:
+        suffix = active_style
+    else:
+        suffix = f"{SINGLE_SCENE_DIRECTIVE}. {active_style}"
+    max_prefix = max(120, 2048 - len(suffix) - 2)
     if len(prefix) > max_prefix:
         prefix = prefix[:max_prefix].rsplit(" ", 1)[0].strip(" ,.")
     if prefix:
-        return f"{prefix}. {LOCKED_STYLE_BIBLE}"[:2048]
-    return LOCKED_STYLE_BIBLE[:2048]
+        return f"{prefix}. {suffix}"[:2048]
+    return suffix[:2048]
 
 
 def _infer_auto_stack(topic: str, plan_summary: str, recommended: str) -> str:
@@ -1086,6 +1137,13 @@ def _normalize_storyboard(
     if not isinstance(raw_beats, list) or not raw_beats:
         raise RuntimeError("Gemini Stage 1 returned storyboard with 0 beats.")
 
+    resolved_stack = (
+        requested_stack
+        if requested_stack != "auto"
+        else _infer_auto_stack(topic, plan_summary, str(raw_sb.get("recommended_stack") or ""))
+    )
+    active_style_bible = _style_bible_for_stack(resolved_stack, str(raw_sb.get("style_bible") or ""))
+
     camera_cycle = ["zoom_in", "pan_left", "zoom_out", "pan_right", "impact_shake"]
     normalized_beats: list[dict[str, Any]] = []
     prev_framing = ""
@@ -1098,7 +1156,12 @@ def _normalize_storyboard(
             continue
         speaker = _normalize_speaker(str(b.get("speaker") or "narrator"), characters)
         if speaker != "narrator" and speaker not in characters:
-            characters[speaker] = "distinct comic protagonist in dark moody attire"
+            default_char = (
+                "stylized 3D focal subject in minimalist dark attire"
+                if resolved_stack in {"threejs-3d", "hyperframes"}
+                else "distinct comic protagonist in dark moody attire"
+            )
+            characters[speaker] = default_char
 
         shot_framing = _normalize_framing(str(b.get("shot_framing") or b.get("framing") or ""), idx, prev_framing)
         prev_framing = shot_framing
@@ -1120,6 +1183,8 @@ def _normalize_storyboard(
             spoken,
             characters,
             shot_framing=shot_framing,
+            style_bible=active_style_bible,
+            stack_mode=resolved_stack,
         )
 
         normalized_beats.append(
@@ -1141,22 +1206,117 @@ def _normalize_storyboard(
     if len(normalized_beats) < 8:
         raise RuntimeError(f"Gemini Stage 1 produced too few valid beats ({len(normalized_beats)}).")
 
-    resolved_stack = (
-        requested_stack
-        if requested_stack != "auto"
-        else _infer_auto_stack(topic, plan_summary, str(raw_sb.get("recommended_stack") or ""))
-    )
-
     title = str(raw_sb.get("title") or topic[:48]).strip() or "Forge Production"
     return {
         "title": title,
         "topic": topic,
         "plan_summary_used": plan_summary[:2000],
         "resolved_stack": resolved_stack,
-        "style_bible": LOCKED_STYLE_BIBLE,
+        "style_bible": active_style_bible,
         "characters": characters,
         "beats": normalized_beats,
     }
+
+
+def _build_stage_plan_prompt(
+    topic: str,
+    requested_stack: str,
+    target_beats_note: str,
+    plan_block: str,
+    blueprint_block: str,
+    skills_block: str,
+    tight_mode: bool = False,
+) -> str:
+    if requested_stack == "threejs-3d":
+        style_rule = (
+            f'3. `style_bible`: MUST describe a cohesive 3D WebGL visual style (e.g. "{THREEJS_3D_STYLE_BIBLE}"). '
+            "Never use 2D comic illustration wording."
+        )
+        example_stack = "threejs-3d"
+        example_style = THREEJS_3D_STYLE_BIBLE
+        example_prompt = f"Wide 3D architectural camera sweep of glowing geometry, {THREEJS_3D_STYLE_BIBLE}"
+    elif requested_stack == "hyperframes":
+        style_rule = (
+            f'3. `style_bible`: MUST describe a warm editorial motion graphics style (e.g. "{HYPERFRAMES_STYLE_BIBLE}"). '
+            "Never use 2D comic illustration wording."
+        )
+        example_stack = "hyperframes"
+        example_style = HYPERFRAMES_STYLE_BIBLE
+        example_prompt = f"Minimalist kinetic motion graphic framing key metric callout, {HYPERFRAMES_STYLE_BIBLE}"
+    elif requested_stack == "auto":
+        style_rule = (
+            '3. `style_bible`: Choose a stack-appropriate visual style bible matching `recommended_stack` '
+            f'(use "{LOCKED_STYLE_BIBLE}" for "comic-2d", "{THREEJS_3D_STYLE_BIBLE}" for "threejs-3d", '
+            f'or "{HYPERFRAMES_STYLE_BIBLE}" for "hyperframes").'
+        )
+        example_stack = "comic-2d"
+        example_style = LOCKED_STYLE_BIBLE
+        example_prompt = f"Wide establishing shot of atmospheric setting, {LOCKED_STYLE_BIBLE}"
+    else:
+        style_rule = f'3. `style_bible`: MUST be this exact string verbatim:\n"{LOCKED_STYLE_BIBLE}"'
+        example_stack = requested_stack
+        example_style = LOCKED_STYLE_BIBLE
+        example_prompt = f"Wide establishing shot of atmospheric setting, {LOCKED_STYLE_BIBLE}"
+
+    concise_note = (
+        "CRITICAL CONCISENESS: Keep EVERY field ultra-compact so the JSON fits cleanly within 8192 tokens: "
+        "each `characters` value <= 18 words, each `text` 5-9 words, each `image_prompt` <= 18 words (one single scene only, do NOT repeat style_bible or full character bio inside every beat)."
+        if tight_mode
+        else "Keep `image_prompt` crisp (15-30 words, single-scene visual composition matching `shot_framing` without repeating full character bios)."
+    )
+
+    return f"""
+You are an elite Film Director, Shot Planner, and Showrunner for Forge.
+Transform the exact user topic and creative alignment brief below into a gripping vertical/widescreen production storyboard with {target_beats_note} crisp beats (2 to 4 seconds each).
+{plan_block}{blueprint_block}{skills_block}
+Exact User Topic / Prompt:
+{topic}
+
+Requested Render Stack: {requested_stack}
+
+STRICT REQUIREMENTS:
+1. Stay 100% faithful to the Exact User Topic and EVERY decision in the Locked Plan & Creative Alignment Brief (never drift to unrelated topics).
+2. `recommended_stack`: If Requested Render Stack is "auto", choose the single best stack from `"comic-2d"`, `"threejs-3d"`, `"hyperframes"`. Otherwise set it to "{requested_stack}".
+{style_rule}
+4. `characters`: JSON dict mapping every recurring character's name (NOT "narrator") to an exact physical appearance description (adult build/demeanor, skin tone, hair, eyes, facial features, full-coverage attire/colors). Keep strictly PG-rated & SFW.
+5. `beats`: Array of {target_beats_note} fast-paced beats (each spoken `text` 5-11 words, pure prose without markdown or speaker tags).
+{concise_note}
+Each beat MUST include:
+- `title`: 2-4 word beat label.
+- `text`: Pure spoken dialogue or narration prose (NO markdown, NO "Narrator:", NO brackets).
+- `speaker`: `"narrator"` or an exact key from `characters`.
+- `shot_framing`: MUST be strictly one of `"wide"`, `"over_the_shoulder"`, `"low_angle"`, `"profile"`, `"close_up"`, `"hands_detail"`. EXPLICITLY FORBIDDEN: repeating front-facing mugshots or repeating the same `shot_framing` on consecutive beats!
+- `camera`: one of `"zoom_in"`, `"zoom_out"`, `"pan_left"`, `"pan_right"`, `"impact_shake"`.
+- `sfx`: one of `"impact"`, `"whoosh"`, `"heartbeat"`, `"footsteps"`, `"fire"`, `"ambience"`, `"none"`.
+- `sfx_keyword`: Specific 2-3 word Foley search phrase for Openverse CC0 audio (e.g. `"heavy stone impact"`, `"cinematic whoosh"`, `"horse hooves gravel"`, `"crackling torch fire"`, `"palace wind ambience"`, `"none"`).
+- `visual_cue`: Concise 3-6 word on-screen/3D scene motif for HyperFrames / Three.js compositions.
+- `metric`: Optional short stat/callout (e.g. `"1707 AD"`, `"-40% TREASURY"`, or `""`).
+- `image_prompt`: PG-rated single-scene composition matching `shot_framing`. Never include text/letters/speech bubbles.
+
+Return STRICT JSON matching:
+{{
+  "title": "Short Dramatic Title",
+  "recommended_stack": "{example_stack}",
+  "style_bible": "{example_style}",
+  "characters": {{
+    "Character Name": "adult build, hair, face, eyes, full-coverage attire description"
+  }},
+  "beats": [
+    {{
+      "title": "Hook",
+      "text": "Spoken line for this beat.",
+      "speaker": "narrator",
+      "shot_framing": "wide",
+      "camera": "zoom_in",
+      "sfx": "impact",
+      "sfx_keyword": "deep cinematic impact",
+      "visual_cue": "Golden empire crumbling",
+      "metric": "1707",
+      "image_prompt": "{example_prompt}"
+    }}
+  ]
+}}
+"""
 
 
 def stage_plan(cli_prompt: str = "", stack_arg: str = "auto") -> None:
@@ -1183,85 +1343,74 @@ def stage_plan(cli_prompt: str = "", stack_arg: str = "auto") -> None:
     )
     skills_block = f"\n=== ARMED SKILLS ===\n{skills_text}\n" if skills_text else ""
 
-    target_beats_note = "16 to 22"
+    target_beats_note = "14 to 18"
     if isinstance(blueprint, dict):
         rec_b = blueprint.get("cut_cadence", {}).get("recommended_beats_count")
         if isinstance(rec_b, int) and 12 <= rec_b <= 22:
-            target_beats_note = f"{max(14, rec_b - 2)} to {min(22, rec_b + 2)}"
+            target_beats_note = f"{max(12, rec_b - 2)} to {min(20, rec_b + 2)}"
 
-    prompt = f"""
-You are an elite Film Director, Shot Planner, and Showrunner for Forge.
-Transform the exact user topic and creative alignment brief below into a gripping vertical/widescreen production storyboard with {target_beats_note} crisp beats (2 to 4 seconds each).
-{plan_block}{blueprint_block}{skills_block}
-Exact User Topic / Prompt:
-{topic}
-
-Requested Render Stack: {requested_stack}
-
-STRICT REQUIREMENTS:
-1. Stay 100% faithful to the Exact User Topic and EVERY decision in the Locked Plan & Creative Alignment Brief (never drift to unrelated topics).
-2. `recommended_stack`: If Requested Render Stack is "auto", choose the single best stack from `"comic-2d"`, `"threejs-3d"`, `"hyperframes"`. Otherwise set it to "{requested_stack}".
-3. `style_bible`: MUST be this exact string verbatim:
-"{LOCKED_STYLE_BIBLE}"
-4. `characters`: JSON dict mapping every recurring character's name (NOT "narrator") to an exact, hyper-specific physical appearance description (adult build/demeanor, skin tone, hair color/style, eye color, facial features, exact full-coverage attire/colors) for character consistency across frames. Keep strictly PG-rated & SFW.
-5. `beats`: Array of {target_beats_note} fast-paced beats (each spoken `text` 5–11 words, pure prose without markdown or speaker tags).
-Each beat MUST include:
-- `title`: 2–4 word beat label.
-- `text`: Pure spoken dialogue or narration prose (NO markdown, NO "Narrator:", NO brackets).
-- `speaker`: `"narrator"` or an exact key from `characters`.
-- `shot_framing`: MUST be strictly one of `"wide"`, `"over_the_shoulder"`, `"low_angle"`, `"profile"`, `"close_up"`, `"hands_detail"`. EXPLICITLY FORBIDDEN: repeating front-facing passport/mugshot portraits or repeating the same `shot_framing` on consecutive beats!
-- `camera`: one of `"zoom_in"`, `"zoom_out"`, `"pan_left"`, `"pan_right"`, `"impact_shake"`.
-- `sfx`: one of `"impact"`, `"whoosh"`, `"heartbeat"`, `"footsteps"`, `"fire"`, `"ambience"`, `"none"`.
-- `sfx_keyword`: Specific 2–3 word Foley search phrase for Openverse CC0 audio (e.g. `"heavy stone impact"`, `"cinematic whoosh"`, `"horse hooves gravel"`, `"crackling torch fire"`, `"palace wind ambience"`, `"none"`).
-- `visual_cue`: Concise 3–6 word on-screen/3D scene motif for HyperFrames / Three.js compositions.
-- `metric`: Optional short stat/callout (e.g. `"1707 AD"`, `"-40% TREASURY"`, or `""`).
-- `image_prompt`: Detailed PG-rated visual composition matching `shot_framing` (e.g. low-angle upward view / over-the-shoulder view / tight hands detail), embedding exact character descriptions and `{LOCKED_STYLE_BIBLE}`. Never include text/letters/speech bubbles.
-
-Return STRICT JSON matching:
-{{
-  "title": "Short Dramatic Title",
-  "recommended_stack": "comic-2d",
-  "style_bible": "{LOCKED_STYLE_BIBLE}",
-  "characters": {{
-    "Character Name": "adult build, hair, face, eyes, full-coverage attire description"
-  }},
-  "beats": [
-    {{
-      "title": "Hook",
-      "text": "Spoken line for this beat.",
-      "speaker": "narrator",
-      "shot_framing": "wide",
-      "camera": "zoom_in",
-      "sfx": "impact",
-      "sfx_keyword": "deep cinematic impact",
-      "visual_cue": "Golden empire crumbling",
-      "metric": "1707",
-      "image_prompt": "Wide establishing shot of ..., {LOCKED_STYLE_BIBLE}"
-    }}
-  ]
-}}
-"""
+    prompt = _build_stage_plan_prompt(
+        topic=topic,
+        requested_stack=requested_stack,
+        target_beats_note=target_beats_note,
+        plan_block=plan_block,
+        blueprint_block=blueprint_block,
+        skills_block=skills_block,
+        tight_mode=False,
+    )
     try:
-        raw = call_gemini(prompt, response_mime="application/json", temperature=0.5, max_output_tokens=16384)
+        raw = call_gemini(prompt, response_mime="application/json", temperature=0.5, max_output_tokens=8192)
         parsed = _extract_json_object(raw)
-        if not parsed or not isinstance(parsed.get("beats"), list):
-            raise RuntimeError(f"Gemini Stage 1 returned invalid JSON storyboard:\n{raw[:1200]}")
+        retried_tight = False
+        if not parsed or not isinstance(parsed.get("beats"), list) or len(parsed.get("beats") or []) < 8:
+            retried_tight = True
+            print(
+                "[forge_agent] Stage 1 JSON parse failed or output truncated; "
+                "retrying once with tighter prompt (10-12 beats, shorter descriptions)...",
+                file=sys.stderr,
+            )
+            tight_prompt = _build_stage_plan_prompt(
+                topic=topic,
+                requested_stack=requested_stack,
+                target_beats_note="10 to 12",
+                plan_block=plan_block[:1500],
+                blueprint_block="",
+                skills_block="",
+                tight_mode=True,
+            )
+            raw_retry = call_gemini(
+                tight_prompt,
+                response_mime="application/json",
+                temperature=0.35,
+                max_output_tokens=8192,
+            )
+            parsed = _extract_json_object(raw_retry)
+            if not parsed or not isinstance(parsed.get("beats"), list) or len(parsed.get("beats") or []) == 0:
+                raise RuntimeError(
+                    f"Gemini Stage 1 returned invalid JSON storyboard even after retry:\n{raw_retry[:1200]}"
+                )
 
         beat_count = len(parsed.get("beats") or [])
-        if beat_count < 14:
-            print(f"[forge_agent] Expanding storyboard from {beat_count} to 16-22 beats...", flush=True)
+        if not retried_tight and beat_count < 12:
+            print(f"[forge_agent] Expanding storyboard from {beat_count} to 14-18 beats...", flush=True)
+            resolved_hint = requested_stack if requested_stack != "auto" else str(parsed.get("recommended_stack") or "comic-2d")
+            active_style_hint = _style_bible_for_stack(resolved_hint, str(parsed.get("style_bible") or ""))
             expand_prompt = f"""
-Expand the storyboard JSON below so `beats` contains 16 to 22 crisp beats (each 5-11 spoken words) faithful to topic "{topic}" and plan summary "{plan_summary[:800]}".
-Vary `shot_framing` dynamically across "wide", "over_the_shoulder", "low_angle", "profile", "close_up", "hands_detail" (never repeat front-facing mugshots), include `sfx_keyword`, `visual_cue`, `metric`, and embed character descriptions + `style_bible` in every PG-rated `image_prompt`.
+Expand the storyboard JSON below so `beats` contains 14 to 18 crisp beats (each 5-10 spoken words) faithful to topic "{topic}" and plan summary "{plan_summary[:800]}".
+Keep descriptions compact so JSON fits within 8192 tokens.
+Vary `shot_framing` dynamically across "wide", "over_the_shoulder", "low_angle", "profile", "close_up", "hands_detail" (never repeat mugshots), include `sfx_keyword`, `visual_cue`, `metric`, and set `style_bible` to "{active_style_hint}".
 Current JSON:
 {json.dumps(parsed, indent=2)}
 
 Return STRICT JSON with keys "title", "recommended_stack", "style_bible", "characters", "beats".
 """
-            raw2 = call_gemini(expand_prompt, response_mime="application/json", temperature=0.4, max_output_tokens=16384)
-            parsed2 = _extract_json_object(raw2)
-            if parsed2 and isinstance(parsed2.get("beats"), list) and len(parsed2["beats"]) >= beat_count:
-                parsed = parsed2
+            try:
+                raw2 = call_gemini(expand_prompt, response_mime="application/json", temperature=0.4, max_output_tokens=8192)
+                parsed2 = _extract_json_object(raw2)
+                if parsed2 and isinstance(parsed2.get("beats"), list) and len(parsed2["beats"]) >= beat_count:
+                    parsed = parsed2
+            except Exception as expand_exc:
+                print(f"[forge_agent] Stage 1 expansion skipped ({expand_exc}); keeping {beat_count}-beat storyboard.", file=sys.stderr)
 
         storyboard = _normalize_storyboard(parsed, topic, requested_stack, plan_summary)
     except Exception as exc:
@@ -1755,55 +1904,78 @@ def _synthesize_fallback_sfx_wav(kind: str, dest_wav: Path) -> Path:
     return dest_wav
 
 
-def _fetch_openverse_sfx(keyword: str, dest_wav: Path, rate_limited_flag: list[bool]) -> bool:
+def _fetch_openverse_sfx(
+    keyword: str,
+    dest_wav: Path,
+    rate_limited_flag: list[bool],
+    category: str = "",
+) -> bool:
     if rate_limited_flag[0] or not keyword or keyword == "none":
         return False
 
-    api_url = (
-        f"https://api.openverse.org/v1/audio/?q={quote(keyword)}"
-        "&license=cc0&source=freesound&format=json"
-    )
     headers = {"User-Agent": "ForgeVideoEngine/2.0 (https://github.com/HackerNext/forge-render-engine)"}
-    try:
-        resp = requests.get(api_url, timeout=8, headers=headers)
-        if resp.status_code == 429:
-            print("[forge_agent] Openverse CC0 API rate-limited (HTTP 429); falling back to FFmpeg SFX.", file=sys.stderr)
-            rate_limited_flag[0] = True
+    search_queries: list[tuple[str, str]] = [
+        (keyword, "&license=cc0&source=freesound&format=json"),
+        (keyword, "&license=cc0,pdm&format=json"),
+    ]
+    clean_cat = re.sub(r"\s+", " ", str(category or "").strip()).lower()
+    if clean_cat and clean_cat != "none" and clean_cat != keyword:
+        search_queries.append((clean_cat, "&license=cc0,pdm&format=json"))
+
+    for q_term, params in search_queries:
+        if rate_limited_flag[0]:
             return False
-        if not resp.ok:
-            return False
-        results = (resp.json() or {}).get("results") or []
-        for item in results[:4]:
-            dl_url = str(item.get("url") or "").strip()
-            if not dl_url:
-                continue
-            tmp_dl = dest_wav.with_suffix(".dl")
-            try:
-                dl = requests.get(dl_url, timeout=10, headers=headers)
-                if not dl.ok or len(dl.content) < 1000:
-                    continue
-                tmp_dl.write_bytes(dl.content)
-                conv = run_cmd(
-                    [
-                        "ffmpeg", "-y", "-i", str(tmp_dl),
-                        "-t", "2.0",
-                        "-af", "aresample=44100,loudnorm=I=-18:TP=-2.0,afade=t=in:ss=0:d=0.03,afade=t=out:st=1.4:d=0.6",
-                        "-ac", "2", "-ar", "44100", "-c:a", "pcm_s16le",
-                        str(dest_wav),
-                    ],
-                    check=False,
+        api_url = f"https://api.openverse.org/v1/audio/?q={quote(q_term)}{params}"
+        try:
+            resp = requests.get(api_url, timeout=8, headers=headers)
+            if resp.status_code == 429:
+                print("[forge_agent] Openverse CC0 API rate-limited (HTTP 429); falling back to FFmpeg SFX.", file=sys.stderr)
+                rate_limited_flag[0] = True
+                return False
+            if not resp.ok:
+                print(
+                    f"[forge_agent] Openverse query '{q_term}' returned HTTP {resp.status_code}; trying next query...",
+                    file=sys.stderr,
                 )
-                tmp_dl.unlink(missing_ok=True)
-                if conv.returncode == 0 and dest_wav.exists() and dest_wav.stat().st_size > 2000:
-                    return True
-            except Exception:
-                tmp_dl.unlink(missing_ok=True)
-    except Exception as exc:
-        print(f"[forge_agent] Openverse Foley query warning ({keyword}): {exc}", file=sys.stderr)
+                continue
+            results = (resp.json() or {}).get("results") or []
+            if not results:
+                continue
+            for item in results[:4]:
+                dl_url = str(item.get("url") or "").strip()
+                if not dl_url:
+                    continue
+                tmp_dl = dest_wav.with_suffix(".dl")
+                try:
+                    dl = requests.get(dl_url, timeout=10, headers=headers)
+                    if not dl.ok or len(dl.content) < 1000:
+                        continue
+                    tmp_dl.write_bytes(dl.content)
+                    conv = run_cmd(
+                        [
+                            "ffmpeg", "-y", "-i", str(tmp_dl),
+                            "-t", "2.0",
+                            "-af", "aresample=44100,loudnorm=I=-18:TP=-2.0,afade=t=in:ss=0:d=0.03,afade=t=out:st=1.4:d=0.6",
+                            "-ac", "2", "-ar", "44100", "-c:a", "pcm_s16le",
+                            str(dest_wav),
+                        ],
+                        check=False,
+                    )
+                    tmp_dl.unlink(missing_ok=True)
+                    if conv.returncode == 0 and dest_wav.exists() and dest_wav.stat().st_size > 2000:
+                        print(
+                            f"[forge_agent] Openverse CC0 SFX downloaded: query='{q_term}' -> {dest_wav.name} ({dest_wav.stat().st_size} bytes)",
+                            flush=True,
+                        )
+                        return True
+                except Exception:
+                    tmp_dl.unlink(missing_ok=True)
+        except Exception as exc:
+            print(f"[forge_agent] Openverse Foley query warning ({q_term}): {exc}", file=sys.stderr)
     return False
 
 
-def _prepare_foley_sfx_assets(beats: list[dict[str, Any]]) -> tuple[dict[str, str], str]:
+def _prepare_foley_sfx_assets(beats: list[dict[str, Any]]) -> tuple[dict[str, str], str, int, int]:
     sfx_cache_dir = WORK_DIR / "sfx_cache"
     sfx_cache_dir.mkdir(parents=True, exist_ok=True)
     rate_limited_flag = [False]
@@ -1823,24 +1995,45 @@ def _prepare_foley_sfx_assets(beats: list[dict[str, Any]]) -> tuple[dict[str, st
 
         slug = re.sub(r"[^a-z0-9]+", "_", cache_key).strip("_")[:48] or cat
         dest_wav = sfx_cache_dir / f"sfx_{slug}.wav"
+        meta_marker = sfx_cache_dir / f"sfx_{slug}.source"
         if not dest_wav.exists():
             fetched = False
             if query_budget > 0 and not rate_limited_flag[0]:
                 query_budget -= 1
-                fetched = _fetch_openverse_sfx(kw, dest_wav, rate_limited_flag)
+                fetched = _fetch_openverse_sfx(kw, dest_wav, rate_limited_flag, category=cat)
                 if fetched:
                     openverse_hits += 1
+                    meta_marker.write_text("openverse", encoding="utf-8")
             if not fetched:
                 _synthesize_fallback_sfx_wav(cat, dest_wav)
+                fallback_hits += 1
+                meta_marker.write_text("ffmpeg", encoding="utf-8")
+        else:
+            src_tag = meta_marker.read_text(encoding="utf-8").strip() if meta_marker.exists() else "ffmpeg"
+            if src_tag == "openverse":
+                openverse_hits += 1
+            else:
                 fallback_hits += 1
         keyword_to_file[cache_key] = str(dest_wav)
 
     sfx_source = "openverse-cc0" if openverse_hits > 0 and fallback_hits == 0 else (
         "openverse-cc0+ffmpeg" if openverse_hits > 0 else "ffmpeg-fallback"
     )
-    save_json(WORK_DIR / "sfx_manifest.json", {"source": sfx_source, "files": keyword_to_file})
-    print(f"[forge_agent] Foley SFX prepared: source={sfx_source} (openverse={openverse_hits}, fallback={fallback_hits})", flush=True)
-    return keyword_to_file, sfx_source
+    save_json(
+        WORK_DIR / "sfx_manifest.json",
+        {
+            "source": sfx_source,
+            "openverseDownloaded": openverse_hits,
+            "fallbackCount": fallback_hits,
+            "files": keyword_to_file,
+        },
+    )
+    print(
+        f"[forge_agent] Stage 2 Foley SFX summary: {openverse_hits} Openverse CC0 SFX file(s) downloaded, "
+        f"{fallback_hits} FFmpeg fallback SFX file(s) synthesized (source={sfx_source}).",
+        flush=True,
+    )
+    return keyword_to_file, sfx_source, openverse_hits, fallback_hits
 
 
 def stage_audio(width_arg: int | None = None, height_arg: int | None = None, fps_arg: int | None = None) -> None:
@@ -1855,6 +2048,13 @@ def stage_audio(width_arg: int | None = None, height_arg: int | None = None, fps
     width, height, fps, _ = _resolve_render_params(job_spec, width_arg, height_arg, fps_arg)
     beats: list[dict[str, Any]] = storyboard["beats"]
     characters: dict[str, str] = storyboard.get("characters") or {}
+
+    kokoro_ready = _get_kokoro_engine() is not None
+    print(
+        f"[forge_agent] Stage 2 Audio starting: primary_tts={'kokoro-onnx' if kokoro_ready else 'edge-tts (kokoro-onnx unavailable)'}, "
+        f"{len(beats)} beats, {width}x{height} @ {fps}fps",
+        flush=True,
+    )
 
     kokoro_map, edge_map = _assign_character_voices(characters, beats)
     storyboard["kokoro_voices"] = kokoro_map
@@ -1887,6 +2087,12 @@ def stage_audio(width_arg: int | None = None, height_arg: int | None = None, fps
             )
             tts_engines_used.add(engine_used)
             beat["tts_engine"] = engine_used
+            chosen_voice = kokoro_voice if engine_used == "kokoro-onnx" else edge_voice
+            print(
+                f"[forge_agent] Stage 2 Beat {idx + 1}/{len(beats)} TTS: engine={engine_used}, "
+                f"speaker={speaker}, voice={chosen_voice}",
+                flush=True,
+            )
 
             raw_dur = probe_duration_sec(raw_audio_file, default=max(1.5, len(text.split()) / 2.6))
             frames = max(30, math.ceil(raw_dur * fps))
@@ -1951,13 +2157,16 @@ def stage_audio(width_arg: int | None = None, height_arg: int | None = None, fps
             beat["audio_file"] = wav_path.name
             timeline_cursor += visual_dur
 
-        _prepare_foley_sfx_assets(beats)
+        _, sfx_source, openverse_hits, fallback_hits = _prepare_foley_sfx_assets(beats)
 
         captions_ass_path = ROOT_DIR / "captions.ass"
         _write_zelva_ass(all_chunks, captions_ass_path, width=width, height=height)
         shutil.copy2(captions_ass_path, WORK_DIR / "captions.ass")
 
         storyboard["tts_engine"] = "+".join(sorted(tts_engines_used)) or "edge-tts"
+        storyboard["sfx_source"] = sfx_source
+        storyboard["sfx_openverse_downloaded"] = openverse_hits
+        storyboard["sfx_fallback_count"] = fallback_hits
         storyboard["final_beat_visual_pad_sec"] = round(visual_pad_frames / float(fps), 4)
         storyboard["total_duration_sec"] = round(timeline_cursor, 3)
         storyboard["total_frames"] = sum(int(b["visual_frames"]) for b in beats)
@@ -1969,6 +2178,7 @@ def stage_audio(width_arg: int | None = None, height_arg: int | None = None, fps
 
     print(
         f"[forge_agent] Stage 2 complete: tts={storyboard['tts_engine']}, "
+        f"openverse_sfx_downloaded={openverse_hits}, ffmpeg_sfx_fallback={fallback_hits}, sfx_source={sfx_source}, "
         f"{len(beats)} beats, total={timeline_cursor:.2f}s (+{storyboard['final_beat_visual_pad_sec']}s final pad), "
         f"{len(all_chunks)} ASS chunks -> captions.ass",
         flush=True,
@@ -2543,6 +2753,19 @@ def _generate_klein_first_then_schnell(
     return "flux-1-schnell" if ok else "local-fallback"
 
 
+def _format_comic_beat_prompt(raw_prompt: str, style_bible: str) -> str:
+    active_style = str(style_bible or "").strip() or LOCKED_STYLE_BIBLE
+    body = re.sub(r"\s+", " ", str(raw_prompt or "").strip())
+    body = body.replace(SINGLE_SCENE_DIRECTIVE, "").replace(active_style, "").strip(" ,.")
+    if not body:
+        body = SAFE_ESTABLISHING_SHOT_DESC
+    suffix = f"{SINGLE_SCENE_DIRECTIVE}. {active_style}"
+    max_body = max(80, 2048 - len(suffix) - 2)
+    if len(body) > max_body:
+        body = body[:max_body].rsplit(" ", 1)[0].strip(" ,.")
+    return f"{body}. {suffix}"[:2048]
+
+
 def _render_comic_2d_assets(storyboard: dict[str, Any], width: int, height: int) -> None:
     account_id = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
     api_token = os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
@@ -2563,41 +2786,51 @@ def _render_comic_2d_assets(storyboard: dict[str, Any], width: int, height: int)
     else:
         gen_w, gen_h = 1024, 1024
 
+    print(
+        f"[forge_agent] Stage 3 [comic-2d] rendering {len(beats)} FLUX keyframes ({gen_w}x{gen_h})...",
+        flush=True,
+    )
+
     for old_img in WORK_DIR.glob("beat_*.jpg"):
         old_img.unlink(missing_ok=True)
-    char_sheet_jpg = WORK_DIR / "character_sheet.jpg"
-    char_sheet_jpg.unlink(missing_ok=True)
+    for stale_ref in (WORK_DIR / "character_sheet.jpg", WORK_DIR / "character_ref.jpg"):
+        stale_ref.unlink(missing_ok=True)
+    char_ref_jpg = WORK_DIR / "character_ref.jpg"
 
-    # 1. Generate character reference sheet first when characters exist
-    ref_sheet_for_beats: Path | None = None
+    # 1. Generate a single close-up head-and-shoulders portrait reference (never a multi-view turnaround sheet)
+    ref_image_for_beats: Path | None = None
     if characters:
-        char_summary = "; ".join(f"{name}: {desc}" for name, desc in list(characters.items())[:4])
-        sheet_prompt = (
-            f"Character design reference turnaround sheet showing full-body and three-quarter views of: {char_summary}. "
-            f"Clean neutral dark studio backdrop, consistent costume details and facial geometry. {style_bible}"
+        lead_name, lead_desc = next(iter(characters.items()))
+        ref_prompt = (
+            f"{CHARACTER_PORTRAIT_DIRECTIVE}, {lead_name}: {lead_desc}. {style_bible}"
+        )[:2048]
+        print(
+            f"[forge_agent] Generating single character portrait reference (1024x1024) for '{lead_name}' -> {char_ref_jpg.name}",
+            flush=True,
         )
-        print(f"[forge_agent] Generating character reference sheet ({gen_w}x{gen_h}) -> character_sheet.jpg", flush=True)
-        sheet_model = _generate_klein_first_then_schnell(
+        ref_model = _generate_klein_first_then_schnell(
             account_id=account_id,
             api_token=api_token,
-            prompt_text=sheet_prompt,
-            dest_jpg=char_sheet_jpg,
-            gen_width=gen_w,
-            gen_height=gen_h,
+            prompt_text=ref_prompt,
+            dest_jpg=char_ref_jpg,
+            gen_width=1024,
+            gen_height=1024,
             ref_image_path=None,
             beat_index=0,
             style_bible=style_bible,
         )
-        if sheet_model != "local-fallback" and char_sheet_jpg.exists() and char_sheet_jpg.stat().st_size >= 1000:
-            ref_sheet_for_beats = char_sheet_jpg
-            storyboard["character_sheet_file"] = char_sheet_jpg.name
-            print(f"[forge_agent] Character reference sheet ready via {sheet_model}.", flush=True)
+        if ref_model != "local-fallback" and char_ref_jpg.exists() and char_ref_jpg.stat().st_size >= 1000:
+            ref_image_for_beats = char_ref_jpg
+            storyboard["character_ref_file"] = char_ref_jpg.name
+            storyboard.pop("character_sheet_file", None)
+            print(f"[forge_agent] Single character portrait reference ready via {ref_model} ({char_ref_jpg.name}).", flush=True)
 
-    # 2. Generate native keyframes passing input_image_0=character_sheet.jpg
+    # 2. Generate native keyframes passing input_image_0=character_ref.jpg and anti-twin-clone directive
     models_used: set[str] = set()
     for idx, beat in enumerate(beats):
         dest_jpg = WORK_DIR / f"beat_{idx:03d}.jpg"
-        prompt_txt = str(beat.get("image_prompt") or "").strip()[:2048]
+        prompt_txt = _format_comic_beat_prompt(str(beat.get("image_prompt") or ""), style_bible)
+        beat["image_prompt"] = prompt_txt
         framing = str(beat.get("shot_framing") or "wide")
         print(
             f"[forge_agent] Generating keyframe {idx + 1}/{len(beats)} ({gen_w}x{gen_h}, {framing}) -> {dest_jpg.name}",
@@ -2610,7 +2843,7 @@ def _render_comic_2d_assets(storyboard: dict[str, Any], width: int, height: int)
             dest_jpg=dest_jpg,
             gen_width=gen_w,
             gen_height=gen_h,
-            ref_image_path=ref_sheet_for_beats,
+            ref_image_path=ref_image_for_beats,
             beat_index=idx,
             style_bible=style_bible,
         )
@@ -2647,9 +2880,23 @@ def _copy_local_npm_vendor(vendor_dir: Path, package_rel_candidates: list[str], 
     return ""
 
 
+def _quantize_clip_timings(beats: list[dict[str, Any]], raw_total_dur: float) -> tuple[list[tuple[float, float]], float]:
+    """Quantize beat timings to non-overlapping millisecond-aligned boundaries for HyperFrames lint."""
+    timings: list[tuple[float, float]] = []
+    cursor_ms = 0
+    for b in beats:
+        dur_sec = float(b.get("visual_duration_sec") or b.get("duration_sec") or 2.8)
+        dur_ms = max(200, int(round(dur_sec * 1000.0)))
+        timings.append((round(cursor_ms / 1000.0, 3), round(dur_ms / 1000.0, 3)))
+        cursor_ms += dur_ms
+    total_dur = max(round(raw_total_dur, 3), round(cursor_ms / 1000.0, 3))
+    return timings, total_dur
+
+
 def _build_hyperframes_html(storyboard: dict[str, Any], width: int, height: int, vendor_dir: Path) -> str:
     beats: list[dict[str, Any]] = storyboard["beats"]
-    total_dur = float(storyboard.get("total_duration_sec") or sum(float(b.get("visual_duration_sec") or 2.8) for b in beats))
+    raw_total = float(storyboard.get("total_duration_sec") or sum(float(b.get("visual_duration_sec") or 2.8) for b in beats))
+    clip_timings, total_dur = _quantize_clip_timings(beats, raw_total)
     title = html_lib.escape(str(storyboard.get("title") or "Forge Kinetic Story"))
     is_portrait = height >= width
     bottom_safe = 300 if is_portrait else 150
@@ -2671,8 +2918,8 @@ def _build_hyperframes_html(storyboard: dict[str, Any], width: int, height: int,
                 "framing": str(b.get("shot_framing") or "wide").replace("_", " ").upper(),
                 "cue": str(b.get("visual_cue") or b.get("title") or ""),
                 "metric": str(b.get("metric") or ""),
-                "start": float(b.get("start_sec") or 0.0),
-                "dur": float(b.get("visual_duration_sec") or b.get("duration_sec") or 2.8),
+                "start": clip_timings[idx][0],
+                "dur": clip_timings[idx][1],
             }
             for idx, b in enumerate(beats)
         ]
@@ -2680,8 +2927,7 @@ def _build_hyperframes_html(storyboard: dict[str, Any], width: int, height: int,
 
     sections_html: list[str] = []
     for idx, b in enumerate(beats):
-        st = float(b.get("start_sec") or 0.0)
-        dur = float(b.get("visual_duration_sec") or b.get("duration_sec") or 2.8)
+        st, dur = clip_timings[idx]
         b_title = html_lib.escape(str(b.get("title") or f"Beat {idx + 1}"))
         b_cue = html_lib.escape(str(b.get("visual_cue") or b.get("text") or "")[:90])
         b_metric = html_lib.escape(str(b.get("metric") or f"{idx + 1:02d}/{len(beats):02d}"))
@@ -2817,7 +3063,8 @@ def _build_hyperframes_html(storyboard: dict[str, Any], width: int, height: int,
 
 def _build_threejs_html(storyboard: dict[str, Any], width: int, height: int, vendor_dir: Path) -> str:
     beats: list[dict[str, Any]] = storyboard["beats"]
-    total_dur = float(storyboard.get("total_duration_sec") or sum(float(b.get("visual_duration_sec") or 2.8) for b in beats))
+    raw_total = float(storyboard.get("total_duration_sec") or sum(float(b.get("visual_duration_sec") or 2.8) for b in beats))
+    clip_timings, total_dur = _quantize_clip_timings(beats, raw_total)
     title = html_lib.escape(str(storyboard.get("title") or "Forge 3D Scene"))
     is_portrait = height >= width
     bottom_safe = 300 if is_portrait else 150
@@ -2843,8 +3090,8 @@ def _build_threejs_html(storyboard: dict[str, Any], width: int, height: int, ven
                 "framing": str(b.get("shot_framing") or "wide"),
                 "camera": str(b.get("camera") or "zoom_in"),
                 "cue": str(b.get("visual_cue") or b.get("title") or ""),
-                "start": float(b.get("start_sec") or 0.0),
-                "dur": float(b.get("visual_duration_sec") or b.get("duration_sec") or 2.8),
+                "start": clip_timings[idx][0],
+                "dur": clip_timings[idx][1],
             }
             for idx, b in enumerate(beats)
         ]
@@ -2852,14 +3099,13 @@ def _build_threejs_html(storyboard: dict[str, Any], width: int, height: int, ven
 
     clips_html: list[str] = []
     for idx, b in enumerate(beats):
-        st = float(b.get("start_sec") or 0.0)
-        dur = float(b.get("visual_duration_sec") or b.get("duration_sec") or 2.8)
+        st, dur = clip_timings[idx]
         b_title = html_lib.escape(str(b.get("title") or f"Beat {idx + 1}"))
         b_framing = html_lib.escape(str(b.get("shot_framing") or "wide").replace("_", " ").upper())
         clips_html.append(
             f"""
     <div class="clip hud-card" id="hud-{idx}" data-start="{st:.3f}" data-duration="{dur:.3f}" data-track-index="1"
-         style="position:absolute;top:{top_safe}px;left:48px;right:48px;padding:16px 20px;border-radius:16px;background:rgba(20,20,19,0.78);border:1px solid rgba(217,119,87,0.45);opacity:0;z-index:20;">
+         style="position:absolute;top:{top_safe}px;left:48px;right:48px;padding:16px 20px;border-radius:16px;background:rgba(20,20,19,0.92);border:1px solid rgba(217,119,87,0.45);opacity:0;z-index:20;">
       <div style="font-size:16px;font-weight:700;letter-spacing:2px;color:#D97757;">{idx + 1:02d} · 3D CAM: {b_framing}</div>
       <div style="font-size:{34 if is_portrait else 28}px;font-weight:800;color:#F4F3EE;margin-top:6px;">{b_title}</div>
     </div>"""
@@ -2904,7 +3150,7 @@ def _build_threejs_html(storyboard: dict[str, Any], width: int, height: int, ven
       var H = {height};
       var canvas = document.getElementById("three-stage");
 
-      // Deterministic PRNG (no Math.random allowed in HyperFrames compositions)
+      // Deterministic PRNG for HyperFrames seek reproducibility
       var seed = 133742;
       function nextRand() {{
         seed = (seed * 1664525 + 1013904223) >>> 0;
@@ -2925,7 +3171,15 @@ def _build_threejs_html(storyboard: dict[str, Any], width: int, height: int, ven
       var renderer = null, scene = null, camera = null;
       var pillars = [], heroCore = null, ringMesh = null, particles = null;
 
-      if (typeof THREE !== "undefined") {{
+      var hasWebGL = false;
+      try {{
+        var probeCanvas = document.createElement("canvas");
+        hasWebGL = !!(probeCanvas.getContext("webgl2") || probeCanvas.getContext("webgl"));
+      }} catch (e) {{
+        hasWebGL = false;
+      }}
+
+      if (hasWebGL && typeof THREE !== "undefined") {{
         try {{
           renderer = new THREE.WebGLRenderer({{ canvas: canvas, antialias: true, alpha: false, preserveDrawingBuffer: true }});
           renderer.setSize(W, H, false);
@@ -3116,19 +3370,22 @@ def _render_hyperframes_stack(storyboard: dict[str, Any], stack: str, width: int
         else _build_hyperframes_html(storyboard, width, height, vendor_dir)
     )
     index_html.write_text(html_src, encoding="utf-8")
-    print(f"[forge_agent] Generated {stack} composition -> {index_html}", flush=True)
+    print(f"[forge_agent] Stage 3 [{stack}] generated HyperFrames composition -> {index_html}", flush=True)
 
     # Validate via npx hyperframes lint and npx hyperframes check
+    print(f"[forge_agent] Stage 3 [{stack}] running: npx --yes hyperframes lint", flush=True)
     lint_res = run_cmd(["npx", "--yes", "hyperframes", "lint"], cwd=hf_dir, check=False, timeout=90)
     if lint_res.returncode != 0:
         raise RuntimeError(f"npx hyperframes lint failed:\n{lint_res.stdout}\n{lint_res.stderr}")
 
+    print(f"[forge_agent] Stage 3 [{stack}] running: npx --yes hyperframes check", flush=True)
     check_res = run_cmd(["npx", "--yes", "hyperframes", "check"], cwd=hf_dir, check=False, timeout=180)
     if check_res.returncode != 0:
         raise RuntimeError(f"npx hyperframes check failed:\n{check_res.stdout}\n{check_res.stderr}")
 
+    print(f"[forge_agent] Stage 3 [{stack}] running: npx --yes hyperframes render --fps {fps} --output visuals.mp4", flush=True)
     render_res = run_cmd(
-        ["npx", "--yes", "hyperframes", "render", "--output", "visuals.mp4"],
+        ["npx", "--yes", "hyperframes", "render", "--fps", str(fps), "--output", "visuals.mp4"],
         cwd=hf_dir,
         check=False,
         timeout=600,
@@ -3138,7 +3395,7 @@ def _render_hyperframes_stack(storyboard: dict[str, Any], stack: str, width: int
 
     dest_visuals = WORK_DIR / "visuals.mp4"
     shutil.copy2(visuals_mp4, dest_visuals)
-    print(f"[forge_agent] HyperFrames rendered visuals.mp4 ({dest_visuals.stat().st_size} bytes)", flush=True)
+    print(f"[forge_agent] Stage 3 [{stack}] HyperFrames rendered visuals.mp4 ({dest_visuals.stat().st_size} bytes)", flush=True)
     return dest_visuals
 
 
@@ -3287,10 +3544,17 @@ def stage_render(
     stack = _resolve_effective_stack(stack_arg, storyboard, job_spec)
     storyboard["resolved_stack"] = stack
 
+    print(
+        f"[forge_agent] Stage 3 Render executing visual stack: '{stack}' "
+        f"({width}x{height} @ {fps}fps, {len(storyboard['beats'])} beats)",
+        flush=True,
+    )
+
     try:
         if stack in {"hyperframes", "threejs-3d"}:
             _render_hyperframes_stack(storyboard, stack, width, height, fps)
         elif stack == "i2v-gpu":
+            print("[forge_agent] Stage 3 [i2v-gpu] rendering keyframes + dispatching Kaggle GPU kernel...", flush=True)
             _render_comic_2d_assets(storyboard, width, height)
             ok_kaggle, note = _dispatch_kaggle_i2v_kernel(storyboard, width, height, fps)
             storyboard["i2v_kaggle_used"] = ok_kaggle
@@ -3302,7 +3566,7 @@ def stage_render(
         _save_stage_diagnostics("render", str(exc))
         raise
 
-    print(f"[forge_agent] Stage 3 render complete for stack='{stack}'.", flush=True)
+    print(f"[forge_agent] Stage 3 render complete for visual stack='{stack}'.", flush=True)
 
 
 def stage_images() -> None:
@@ -3595,7 +3859,12 @@ def stage_assemble(
         output_mp4 = ROOT_DIR / "output.mp4"
         visuals_mp4 = WORK_DIR / "visuals.mp4"
 
-        if stack in {"hyperframes", "threejs-3d"} and visuals_mp4.exists() and visuals_mp4.stat().st_size > 1000:
+        if stack in {"hyperframes", "threejs-3d"}:
+            if not visuals_mp4.exists() or visuals_mp4.stat().st_size <= 1000:
+                raise RuntimeError(
+                    f"Missing or empty HyperFrames visual render ({visuals_mp4}) for stack '{stack}'; "
+                    "refusing to fall back to comic-2d."
+                )
             v_dur = probe_duration_sec(visuals_mp4, default=total_dur)
             pad_sec = max(0.0, total_dur - v_dur) + 0.5
             vf_hf = (

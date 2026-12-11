@@ -127,9 +127,9 @@ jobs:
       - name: Clean stale render outputs
         run: |
           rm -f output.mp4 captions.ass bgm.mp3 visuals.mp4
-          rm -rf work/qa_frames work/hyperframes_project work/kaggle_clips work/kaggle_i2v_kernel
-          rm -f work/beat_*.jpg work/beat_*.mp4 work/beat_*.wav work/beat_*.mp3 work/character_sheet.jpg
-          rm -f work/reference_blueprint.json work/storyboard.json work/render_report.json work/qa_report.json work/probe.json work/diagnostics.json
+          rm -rf work/qa_frames work/hyperframes_project work/kaggle_clips work/kaggle_i2v_kernel work/sfx_cache
+          rm -f work/beat_*.jpg work/beat_*.mp4 work/beat_*.wav work/beat_*.mp3 work/character_sheet.jpg work/character_ref.jpg
+          rm -f work/reference_blueprint.json work/storyboard.json work/sfx_manifest.json work/render_report.json work/qa_report.json work/probe.json work/diagnostics.json
 
       - name: Setup Python 3.11
         uses: actions/setup-python@v5
@@ -168,12 +168,22 @@ jobs:
       - name: Install HyperFrames & Chromium Runtime
         if: ${{ inputs.stack_mode == 'hyperframes' || inputs.stack_mode == 'threejs-3d' || steps.plan.outputs.resolved_stack == 'hyperframes' || steps.plan.outputs.resolved_stack == 'threejs-3d' }}
         run: |
+          node --version
+          npm --version
           npm install -g hyperframes gsap three@0.160.1
-          npx --yes playwright install chromium --with-deps || true
+          npx --yes puppeteer browsers install chrome || true
+          npx --yes playwright install chromium --with-deps || npx --yes playwright install chromium || true
+          npx --no-install hyperframes --help >/dev/null || npx --yes hyperframes --help >/dev/null
           echo "FORGE_NODE_GLOBAL_ROOT=$(npm root -g)" >> "$GITHUB_ENV"
 
       - name: "Step 3: Multi-Stack Visual Render (Assets & Codegen)"
-        run: python3 forge_agent.py --stage render --workspace-dir "${{ inputs.workspace_dir }}" --stack "${{ steps.plan.outputs.resolved_stack || inputs.stack_mode }}" --width "${{ inputs.width }}" --height "${{ inputs.height }}" --fps "${{ inputs.fps }}"
+        run: |
+          STACK="${{ steps.plan.outputs.resolved_stack || inputs.stack_mode }}"
+          echo "Executing Step 3 render for stack: $STACK"
+          python3 forge_agent.py --stage render --workspace-dir "${{ inputs.workspace_dir }}" --stack "$STACK" --width "${{ inputs.width }}" --height "${{ inputs.height }}" --fps "${{ inputs.fps }}"
+          if [ "$STACK" = "hyperframes" ] || [ "$STACK" = "threejs-3d" ]; then
+            test -s work/visuals.mp4 || { echo "ERROR: $STACK failed to produce work/visuals.mp4"; exit 1; }
+          fi
 
       - name: "Step 4: FFmpeg Master Assembly & Visual QA"
         run: python3 forge_agent.py --stage assemble --workspace-dir "${{ inputs.workspace_dir }}" --stack "${{ steps.plan.outputs.resolved_stack || inputs.stack_mode }}" --crf "${{ inputs.crf }}" --width "${{ inputs.width }}" --height "${{ inputs.height }}" --fps "${{ inputs.fps }}"
@@ -189,11 +199,13 @@ jobs:
             bgm.mp3
             work/reference_blueprint.json
             work/storyboard.json
+            work/sfx_manifest.json
             work/captions_words.json
             work/qa_report.json
             work/probe.json
             work/render_report.json
             work/diagnostics.json
+            work/character_ref.jpg
             work/character_sheet.jpg
             work/beat_*.jpg
             work/qa_frames/*.png

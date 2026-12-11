@@ -178,6 +178,7 @@ fun PlanArtifactTimelineCard(
 ) {
     val palette = ForgeTheme.palette
     EditorialCard(
+        onClick = onOpenPlanSheet,
         containerColor = palette.surface,
         modifier = modifier.fillMaxWidth()
     ) {
@@ -328,6 +329,7 @@ fun RuleProposalTimelineCard(
     var draftRule by remember(proposal.id, proposal.ruleText) { mutableStateOf(proposal.ruleText) }
 
     EditorialCard(
+        onClick = onOpenPlanSheet,
         containerColor = palette.surface,
         modifier = modifier.fillMaxWidth()
     ) {
@@ -457,6 +459,7 @@ fun VideoArtifactTimelineCard(
     var showStackMenu by remember { mutableStateOf(false) }
 
     EditorialCard(
+        onClick = onOpenPlanSheet,
         containerColor = palette.surface,
         modifier = modifier.fillMaxWidth()
     ) {
