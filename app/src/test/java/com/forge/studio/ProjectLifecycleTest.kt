@@ -8,12 +8,15 @@ import com.forge.studio.domain.model.CloudRenderJob
 import com.forge.studio.domain.model.CloudRunStatus
 import com.forge.studio.domain.model.DirectorMode
 import com.forge.studio.domain.model.MediaAttachment
+import com.forge.studio.domain.model.MissionStatus
 import com.forge.studio.domain.model.VideoAspectRatio
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
+import java.nio.file.Files
 
 class ProjectLifecycleTest {
 
@@ -25,8 +28,35 @@ class ProjectLifecycleTest {
         assertTrue(ProjectLifecycle.isReelCompletedOrFailed(draft, AgentPhase.COMPLETED))
         assertTrue(ProjectLifecycle.isReelCompletedOrFailed(draft, AgentPhase.ERROR))
 
-        val withVideo = draft.copy(activeVideoPath = "/tmp/final_reel.mp4")
-        assertTrue(ProjectLifecycle.isReelCompletedOrFailed(withVideo, AgentPhase.IDLE))
+        val staleDraft = draft.copy(activeVideoPath = "/tmp/final_reel.mp4")
+        assertFalse(ProjectLifecycle.isReelCompletedOrFailed(staleDraft, AgentPhase.IDLE))
+
+        val tempVideo = Files.createTempFile("forge_lifecycle_reel_", ".mp4").toFile().apply {
+            writeBytes(byteArrayOf(1, 2, 3, 4))
+            deleteOnExit()
+        }
+        val completedLegacy = draft.copy(
+            missionStatus = MissionStatus.DONE,
+            activeVideoPath = tempVideo.absolutePath
+        )
+        assertTrue(ProjectLifecycle.isReelCompletedOrFailed(completedLegacy, AgentPhase.IDLE))
+
+        val completedJob = draft.copy(
+            missionStatus = MissionStatus.DONE,
+            activeVideoPath = tempVideo.absolutePath,
+            renderJobs = listOf(
+                CloudRenderJob(
+                    jobId = "j0",
+                    projectId = draft.id,
+                    status = CloudRunStatus.COMPLETED_SUCCESS,
+                    localVideoPath = tempVideo.absolutePath
+                )
+            )
+        )
+        assertTrue(ProjectLifecycle.isReelCompletedOrFailed(completedJob, AgentPhase.IDLE))
+
+        val failedMission = draft.copy(missionStatus = MissionStatus.FAILED)
+        assertTrue(ProjectLifecycle.isReelCompletedOrFailed(failedMission, AgentPhase.IDLE))
 
         val failedJob = draft.copy(
             renderJobs = listOf(
@@ -49,6 +79,18 @@ class ProjectLifecycleTest {
             )
         )
         assertFalse(ProjectLifecycle.isReelCompletedOrFailed(runningJob, AgentPhase.IDLE))
+
+        val foreignJob = draft.copy(
+            renderJobs = listOf(
+                CloudRenderJob(
+                    jobId = "j3",
+                    projectId = "other_mission",
+                    status = CloudRunStatus.COMPLETED_SUCCESS,
+                    localVideoPath = tempVideo.absolutePath
+                )
+            )
+        )
+        assertFalse(ProjectLifecycle.isReelCompletedOrFailed(foreignJob, AgentPhase.IDLE))
     }
 
     @Test
@@ -121,7 +163,19 @@ class ProjectLifecycleTest {
 
     @Test
     fun `groupProjectFilesIntoFolders organizes workspace attachments and renders cleanly`() {
-        val project = CloudEngineTemplates.createStarterProject("Folder Test").copy(
+        val tempDir = Files.createTempDirectory("forge_folder_test_").toFile().apply { deleteOnExit() }
+        val renderVideo = File(tempDir, "final_reel.mp4").apply {
+            writeBytes(byteArrayOf(1, 2, 3, 4))
+            deleteOnExit()
+        }
+        val qaFrame = File(tempDir, "frame_50.png").apply {
+            writeBytes(byteArrayOf(5, 6, 7))
+            deleteOnExit()
+        }
+
+        val starter = CloudEngineTemplates.createStarterProject("Folder Test")
+        val project = starter.copy(
+            missionStatus = MissionStatus.DONE,
             attachments = listOf(
                 MediaAttachment(
                     displayName = "clip.mp4",
@@ -132,7 +186,17 @@ class ProjectLifecycleTest {
                     sizeBytes = 2048L
                 )
             ),
-            activeVideoPath = "/tmp/renders/final_reel.mp4"
+            renderJobs = listOf(
+                CloudRenderJob(
+                    jobId = "j_folder",
+                    projectId = starter.id,
+                    runId = 77L,
+                    status = CloudRunStatus.COMPLETED_SUCCESS,
+                    localVideoPath = renderVideo.absolutePath,
+                    localFramePaths = listOf(qaFrame.absolutePath)
+                )
+            ),
+            activeVideoPath = renderVideo.absolutePath
         )
 
         val groups = ProjectLifecycle.groupProjectFilesIntoFolders(project)
@@ -149,5 +213,16 @@ class ProjectLifecycleTest {
 
         val renderFiles = groups.first { it.folderName == "renders/" }.items.map { it.name }
         assertTrue("final_reel.mp4" in renderFiles)
+        assertTrue("frame_50.png" in renderFiles)
+
+        val failedGroups = ProjectLifecycle.groupProjectFilesIntoFolders(
+            project.copy(missionStatus = MissionStatus.FAILED)
+        )
+        assertFalse("renders/" in failedGroups.map { it.folderName })
+
+        val staleDraftGroups = ProjectLifecycle.groupProjectFilesIntoFolders(
+            starter.copy(activeVideoPath = renderVideo.absolutePath)
+        )
+        assertFalse("renders/" in staleDraftGroups.map { it.folderName })
     }
 }

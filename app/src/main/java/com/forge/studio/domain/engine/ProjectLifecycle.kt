@@ -191,7 +191,7 @@ object ProjectLifecycle {
 
     fun resolvedSuccessfulJobForMission(project: ForgeProject): CloudRenderJob? {
         if (project.missionStatus == MissionStatus.FAILED) return null
-        val latest = project.renderJobs.firstOrNull()
+        val latest = project.renderJobs.firstOrNull { it.projectId == project.id }
         if (latest != null && (latest.status == CloudRunStatus.COMPLETED_FAILURE || latest.status == CloudRunStatus.CANCELLED)) {
             return null
         }
@@ -215,15 +215,21 @@ object ProjectLifecycle {
 
     fun isReelCompletedOrFailed(project: ForgeProject, agentPhase: AgentPhase): Boolean {
         if (agentPhase == AgentPhase.COMPLETED || agentPhase == AgentPhase.ERROR) return true
+        val latestStatus = project.renderJobs.firstOrNull { it.projectId == project.id }?.status
+        if (latestStatus == CloudRunStatus.IN_PROGRESS || latestStatus == CloudRunStatus.QUEUED) {
+            return false
+        }
         if (resolvedVideoPathForMission(project) != null) return true
-        val latestStatus = project.renderJobs.firstOrNull()?.status
+        if (project.missionStatus == MissionStatus.DONE || project.missionStatus == MissionStatus.FAILED) {
+            return true
+        }
         return latestStatus == CloudRunStatus.COMPLETED_SUCCESS ||
             latestStatus == CloudRunStatus.COMPLETED_FAILURE ||
             latestStatus == CloudRunStatus.CANCELLED
     }
 
     fun deriveAgentPhaseForProject(project: ForgeProject): Pair<AgentPhase, String> {
-        val latestJob = project.renderJobs.firstOrNull()
+        val latestJob = project.renderJobs.firstOrNull { it.projectId == project.id }
         return when {
             latestJob?.status == CloudRunStatus.COMPLETED_FAILURE || project.missionStatus == MissionStatus.FAILED ->
                 AgentPhase.ERROR to (
@@ -247,7 +253,7 @@ object ProjectLifecycle {
         agentPhase: AgentPhase,
         isResearching: Boolean = false
     ): MissionStatus {
-        val latestJob = project.renderJobs.firstOrNull()
+        val latestJob = project.renderJobs.firstOrNull { it.projectId == project.id }
         return when {
             isActiveMission && isResearching -> MissionStatus.RESEARCHING
             isActiveMission && agentPhase == AgentPhase.RENDERING_CLOUD -> MissionStatus.RENDERING
@@ -453,7 +459,17 @@ object ProjectLifecycle {
                 workspacePath = null
             )
         }
-        project.renderJobs.firstOrNull()?.localFramePaths.orEmpty().forEach { framePath ->
+        val frameSourceJob = if (project.missionStatus == MissionStatus.FAILED) {
+            null
+        } else {
+            resolvedSuccessfulJobForMission(project)
+                ?: project.renderJobs.firstOrNull {
+                    it.projectId == project.id &&
+                        it.status != CloudRunStatus.COMPLETED_FAILURE &&
+                        it.status != CloudRunStatus.CANCELLED
+                }
+        }
+        frameSourceJob?.localFramePaths.orEmpty().forEach { framePath ->
             if (seenRenderPaths.add(framePath)) {
                 val file = File(framePath)
                 renderItems += ProjectFileItem(
